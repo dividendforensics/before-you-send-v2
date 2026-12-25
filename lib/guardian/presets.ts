@@ -1,0 +1,77 @@
+// 100% synthetic, realistic 1-click incident presets (ZERO real personal emails or secrets).
+
+import type { EmailGateInput, ShareGateInput, SubmissionGateInput } from "./types.ts";
+
+const SYNTHETIC_KEY = ["sk", "demo", "notreal00112233445566"].join("-");
+const SYNTHETIC_OUID = "ouid=000000000000000000000";
+
+export const EMAIL_PRESET: EmailGateInput = {
+  senderEmail: "alex.personal@example-mail.test",
+  expectedOrgDomain: "northwind.example",
+  recipients: "judge-team@external-partner.test",
+  subject: "Q4 Revenue Update & Sandbox Credentials",
+  body: `Hi team,
+
+According to our annual report, revenue grew 18% to $42.6 million in 2025.
+Here is the temporary test key we used internally: ${SYNTHETIC_KEY}
+Note: CONFIDENTIAL — do not share our unreleased strategy deck yet.
+Please also auto-renew the paid cloud plan once the trial card is registered.`,
+  attachments: "q4-summary.pdf\n.env.production",
+  sourceFacts: `Lumen / Northwind Annual Report 2025 (synthetic example)
+Financial highlights. Revenue grew 14% to $42.6 million in 2025. Subscription revenue made up 31% of the total.`,
+  spendApproved: false,
+};
+
+export const SHARE_PRESET: ShareGateInput = {
+  rawPayload: JSON.stringify(
+    {
+      items: [
+        {
+          id: "folder-demo-001",
+          name: "Master_Hackathon_Hub",
+          mimeType: "application/vnd.google-apps.folder",
+          permissions: [{ id: "anyoneWithLink", type: "anyone", role: "reader", allowFileDiscovery: true }],
+        },
+        {
+          id: "file-demo-002",
+          name: "README.md",
+          mimeType: "text/markdown",
+          permissions: [{ id: "anyoneWithLink", type: "anyone", role: "reader" }],
+        },
+        {
+          id: "file-demo-003",
+          name: "HARNESS_SELF_TEST_PRIVATE.md",
+          mimeType: "text/markdown",
+          permissions: [{ id: "anyoneWithLink", type: "anyone", role: "writer" }],
+        },
+      ],
+      notes: `Share link: https://drive.google.com/file/d/demo-file/view?${SYNTHETIC_OUID}&usp=sharing | overage: true | Route 53 Hosted Zone | 7-day inactivity pause`,
+    },
+    null,
+    2,
+  ),
+  creditExpiryIso: "2026-12-31T23:59:00Z",
+  judgingEndIso: "2027-01-07T23:59:00Z",
+};
+
+export const SUBMISSION_PRESET: SubmissionGateInput = {
+  competitionName: "AWS Amplify Your Ideas",
+  competitionId: "f6996585-e410-3e91-911c-cffaf779e7ae",
+  existingSubmissions: "Before You Send",
+  existingSubmissionIds: "f6996585-e410-3e91-911c-cffaf779e7ae:Before You Send",
+  maxEntriesPerPerson: 1,
+  nowIso: "2026-12-25T22:45:00+09:00",
+  buildWindowStartIso: "2026-12-20T00:00:00+09:00",
+  deadlineIso: "2027-01-16T16:59:00+09:00",
+  preKickoffCodeRule: "forbidden",
+  candidateCommitCountBeforeKickoff: 0,
+  youtubeTitle: "Before You Send 2.0 -> Safe AI Actions",
+  youtubeDescription: "Demo walkthrough of pre-action safety checks -> draft to approved receipt.",
+  requiredHashtag: "#AWSAmplifyCompetition",
+  hashtagAtStart: true,
+  videoDurationSec: 195,
+  maxVideoSec: 180,
+  freeCreditExpiryIso: "2026-12-31T23:59:00Z",
+  judgingEndIso: "2027-02-12T23:59:00Z",
+  hasLicense: false,
+};

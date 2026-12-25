@@ -1,21 +1,21 @@
-import Checker from "@/components/Checker";
+import GuardianWorkspace from "@/components/GuardianWorkspace";
 
 export default function Home() {
   return (
     <main>
       <header className="hero">
-        <p className="eyebrow">Before You Send</p>
-        <h1>Check what the AI said before you pass it on.</h1>
+        <p className="eyebrow">Before You Send 2.0 · Personal AI Safety Brake</p>
+        <h1>Verify before your AI assistant sends, shares, or submits.</h1>
         <p className="lede">
-          AI answers sound sure even when a figure, a date or a quote is wrong. Paste the answer, check each fact
-          against the original in a few minutes, and send it with receipts.
+          Check outbound emails, Google Drive sharing JSON, billing cliffs, contest unique IDs and deadlines, and AI
+          factual claims against original evidence — then approve with an auditable receipt. Zero login required.
         </p>
       </header>
-      <Checker />
+      <GuardianWorkspace />
       <footer className="foot">
         <p>
-          The AI never gets the last word: a match only counts when its evidence appears word for word in the source
-          you pasted, and you decide every verdict.
+          Deterministic $0 safety checks run locally by default. Optional Amazon Bedrock AI fact-checking from v1
+          stays preserved on the fourth tab when configured. Nothing you paste is stored on a server.
         </p>
       </footer>
     </main>

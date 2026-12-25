@@ -2,9 +2,9 @@ import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Before You Send · Check AI answers against the original",
+  title: "Before You Send 2.0 · Pre-Action Safety Brake for Solo Builders",
   description:
-    "Paste an AI answer, see every checkable fact ranked by risk, compare each one with its original source, and send it with receipts.",
+    "Deterministic $0 safety checks for outbound emails, Drive sharing permissions, billing cliffs, contest duplicate IDs/deadlines, and Quote-Locked AI fact-checking.",
 };
 
 export const viewport: Viewport = { width: "device-width", initialScale: 1, themeColor: "#0f172a" };

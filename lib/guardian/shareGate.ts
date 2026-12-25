@@ -1,0 +1,280 @@
+// Deterministic Share / Google Drive Exposure & Billing Cliff Gate ($0 offline engine).
+
+import { canonicalStringify, sha256Hex } from "./sha256.ts";
+import { detectSensitiveItems, redactSensitiveText, stripOuidParams } from "./secrets.ts";
+import { SCOPE_BOUNDARY_NOTICE, type Finding, type GateDecision, type GuardianReport, type ShareGateInput } from "./types.ts";
+
+const SENSITIVE_NAME_PATTERN =
+  /(readme|blueprint|checklist|strategy|master_handoff|_archive|self_test_private|muse-submission-pack|\.env|secret|credential|keystore)/i;
+
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+
+interface DrivePerm {
+  id?: string;
+  type?: string;
+  role?: string;
+  allowFileDiscovery?: boolean;
+}
+
+interface DriveItem {
+  id?: string;
+  name?: string;
+  mimeType?: string;
+  permissions?: DrivePerm[];
+}
+
+function decisionOf(findings: Finding[]): GateDecision {
+  if (findings.some((f) => f.severity === "block")) return "HOLD";
+  if (findings.some((f) => f.severity === "warn")) return "REVIEW";
+  return "CLEAR";
+}
+
+function extractDriveItems(raw: string): DriveItem[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    const arr = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && Array.isArray((parsed as { items?: unknown[] }).items)
+        ? (parsed as { items: unknown[] }).items
+        : parsed && typeof parsed === "object"
+          ? [parsed]
+          : [];
+    const items: DriveItem[] = [];
+    for (const entry of arr) {
+      if (!entry || typeof entry !== "object") continue;
+      const obj = entry as Record<string, unknown>;
+      if (Array.isArray(obj.permissions) || typeof obj.mimeType === "string") {
+        items.push({
+          id: typeof obj.id === "string" ? obj.id : "unknown-id",
+          name: typeof obj.name === "string" ? obj.name : "unnamed-item",
+          mimeType: typeof obj.mimeType === "string" ? obj.mimeType : "",
+          permissions: Array.isArray(obj.permissions) ? (obj.permissions as DrivePerm[]) : [],
+        });
+      }
+    }
+    return items.length > 0 ? items : null;
+  } catch {
+    return null;
+  }
+}
+
+export function evaluateShareGate(input: ShareGateInput, nowIso?: string): GuardianReport {
+  const findings: Finding[] = [];
+  const uninspectedNotice: string[] = [
+    "Does not connect to Google Drive or AWS APIs directly; inspects only the pasted JSON, URLs, or config text.",
+  ];
+  const checkedAt = nowIso ?? new Date().toISOString();
+  const inputSha256 = sha256Hex(canonicalStringify(input));
+
+  let fixedText = input.rawPayload;
+
+  // 1. Structured Google Drive permissions / audit JSON checks
+  const driveItems = extractDriveItems(input.rawPayload);
+  if (driveItems) {
+    const cmdFixes: string[] = [];
+    driveItems.forEach((item, idx) => {
+      const perms = item.permissions ?? [];
+      for (const perm of perms) {
+        if (perm.type !== "anyone") continue;
+        const role = (perm.role ?? "reader").toLowerCase();
+        const isFolder = item.mimeType === FOLDER_MIME;
+        const isSensitive = SENSITIVE_NAME_PATTERN.test(item.name ?? "");
+        const permId = perm.id ?? "anyoneWithLink";
+
+        if (role === "writer" || role === "commenter" || role === "editor") {
+          const cmd = `gdrive mutate remove-permission ${item.id} ${permId}`;
+          cmdFixes.push(cmd);
+          findings.push({
+            id: `sh-writer-${idx}`,
+            workflow: "share",
+            ruleId: "SHARE_PUBLIC_WRITER",
+            severity: "block",
+            title: `Public ${role} access enabled on ${item.name}`,
+            evidence: `${item.name} (${item.id}): type=anyone, role=${role}`,
+            explanation: "Anyone with the link can modify or comment on this resource.",
+            suggestedFix: `Revoke public access: ${cmd}`,
+            autoFixable: true,
+            fieldPath: `items[${idx}].permissions`,
+          });
+        } else if (isFolder || isSensitive) {
+          const cmd = `gdrive mutate remove-permission ${item.id} ${permId}`;
+          cmdFixes.push(cmd);
+          findings.push({
+            id: `sh-pub-${idx}`,
+            workflow: "share",
+            ruleId: "SHARE_PUBLIC_SENSITIVE_OR_FOLDER",
+            severity: "block",
+            title: `Public link exposed on ${isFolder ? "folder" : "sensitive file"}: ${item.name}`,
+            evidence: `${item.name} (${item.id}): type=anyone, role=${role}${isFolder ? ", folder" : ""}`,
+            explanation: isFolder
+              ? "Public access on a folder exposes every inherited file inside it, including unpublished drafts and strategies."
+              : "This filename matches an internal, private, or unreleased asset pattern that should stay owner-only.",
+            suggestedFix: `Set to owner-only: ${cmd}`,
+            autoFixable: true,
+            fieldPath: `items[${idx}].permissions`,
+          });
+        }
+
+        if (perm.allowFileDiscovery === true) {
+          findings.push({
+            id: `sh-disc-${idx}`,
+            workflow: "share",
+            ruleId: "SHARE_ALLOW_FILE_DISCOVERY",
+            severity: "warn",
+            title: `Search indexing enabled on ${item.name}`,
+            evidence: `${item.name} (${item.id}): allowFileDiscovery=true`,
+            explanation: "This item can appear in search results beyond people who were given the link.",
+            suggestedFix: "Disable allowFileDiscovery so link sharing stays unlisted.",
+            autoFixable: false,
+            fieldPath: `items[${idx}].permissions`,
+          });
+        }
+      }
+    });
+
+    if (cmdFixes.length > 0) {
+      fixedText = `${fixedText}\n\n# Suggested permission remediation commands (review before running):\n${cmdFixes.join("\n")}`;
+    }
+  } else {
+    uninspectedNotice.push("Input was not recognized as Google Drive permissions JSON; permission-object rules skipped.");
+  }
+
+  // 2. ouid query param stripping
+  const ouidRes = stripOuidParams(fixedText);
+  if (ouidRes.removedCount > 0) {
+    const match = input.rawPayload.match(/[?&]ouid=[A-Za-z0-9_-]+/i);
+    findings.push({
+      id: "sh-ouid",
+      workflow: "share",
+      ruleId: "SHARE_OUID_PARAM",
+      severity: "warn",
+      title: "Google account identifier (ouid) present in link",
+      evidence: match ? match[0] : "ouid parameter",
+      explanation: "Sharing URLs with ouid query parameters exposes an account index unnecessary for read access.",
+      suggestedFix: "Remove the ouid query parameter before sharing the URL.",
+      autoFixable: true,
+      fieldPath: "rawPayload",
+    });
+    fixedText = ouidRes.cleaned;
+  }
+
+  // 3. Secrets / PII / confidential markers in raw payload
+  const sens = detectSensitiveItems(input.rawPayload);
+  let secretSeq = 0;
+  for (const hit of sens) {
+    if (hit.kind === "url_param") continue;
+    secretSeq += 1;
+    findings.push({
+      id: `sh-sec-${secretSeq}`,
+      workflow: "share",
+      ruleId: hit.kind === "strategy" ? "SHARE_CONFIDENTIAL_MARKER" : "SHARE_SECRET_OR_ENV",
+      severity: "block",
+      title: hit.label,
+      evidence: hit.match,
+      explanation:
+        hit.kind === "strategy"
+          ? "Unreleased strategy or confidential marker detected inside content prepared for sharing."
+          : "Credential, key, or personal identifier detected inside content prepared for sharing.",
+      suggestedFix:
+        hit.kind === "strategy"
+          ? "Move this content to an owner-only folder before sharing."
+          : "Redact the credential or personal identifier and rotate it if already exposed.",
+      autoFixable: hit.kind !== "strategy",
+      fieldPath: "rawPayload",
+    });
+  }
+
+  // Auto-redact secrets in fixedText
+  const red = redactSensitiveText(fixedText);
+  if (red.count > 0) {
+    fixedText = red.redacted;
+  }
+
+  // 4. Billing cliff / paid add-on / overage text checks
+  const billingPatterns: Array<{ id: string; severity: "block" | "warn"; title: string; regex: RegExp; explanation: string; fix: string }> = [
+    {
+      id: "sh-bill-overage",
+      severity: "block",
+      title: "Paid overage billing flag enabled",
+      regex: /"?overage"?\s*[:=]\s*true|auto[- ]?upgrade\s*[:=]\s*true/i,
+      explanation: "Enabling overage billing can trigger automatic charges beyond the free tier.",
+      fix: "Keep overage disabled unless spending is explicitly approved with a hard budget cap.",
+    },
+    {
+      id: "sh-bill-wholemonth",
+      severity: "block",
+      title: "Whole-month billing cliff detected",
+      regex: /whole[- ]month|from the first (?:cent|\$0\.01)|첫\s*1센트|전액\s*청구/i,
+      explanation: "Exceeding the free threshold may retroactively bill the entire month rather than only the excess.",
+      fix: "Stop workloads before the threshold or confirm whether explicit spend approval is granted.",
+    },
+    {
+      id: "sh-bill-addon",
+      severity: "warn",
+      title: "Separately billed cloud add-on referenced",
+      regex: /Route\s*53\s*Hosted\s*Zone|Amazon\s*Bedrock|bedrock:InvokeModel|\bS3\b.*bucket|HostedZone/i,
+      explanation: "This service is billed separately from $0/month hosting tiers (e.g., Amplify Basic).",
+      fix: "Confirm whether the add-on is required and approve a cost cap before deployment.",
+    },
+    {
+      id: "sh-bill-autopause",
+      severity: "warn",
+      title: "Inactivity auto-pause notice detected",
+      regex: /7[- ]day.*(?:pause|inactiv)|비활동.*(?:일시정지|정지)/i,
+      explanation: "Backend may automatically sleep during a multi-week judging or review window.",
+      fix: "Check platform terms for permitted health-check options or plan an active warm-up before judging.",
+    },
+  ];
+
+  for (const bp of billingPatterns) {
+    const m = input.rawPayload.match(bp.regex);
+    if (m) {
+      findings.push({
+        id: bp.id,
+        workflow: "share",
+        ruleId: "SHARE_BILLING_CLIFF_RISK",
+        severity: bp.severity,
+        title: bp.title,
+        evidence: m[0],
+        explanation: bp.explanation,
+        suggestedFix: bp.fix,
+        autoFixable: false,
+        fieldPath: "rawPayload",
+      });
+    }
+  }
+
+  // 5. Optional credit expiry vs judging end check
+  if (input.creditExpiryIso.trim() && input.judgingEndIso.trim()) {
+    const exp = Date.parse(input.creditExpiryIso);
+    const end = Date.parse(input.judgingEndIso);
+    if (!Number.isNaN(exp) && !Number.isNaN(end) && exp < end) {
+      findings.push({
+        id: "sh-credit-exp",
+        workflow: "share",
+        ruleId: "SHARE_BILLING_CLIFF_RISK",
+        severity: "block",
+        title: "Free credit expires before judging/review ends",
+        evidence: `creditExpiry=${input.creditExpiryIso} < judgingEnd=${input.judgingEndIso}`,
+        explanation: "The live deployment could go offline or incur charges before reviewers finish evaluating it.",
+        suggestedFix: "Record a self-contained demo video before expiry and verify hosting continuity or spend approval.",
+        autoFixable: false,
+        fieldPath: "creditExpiryIso",
+      });
+    }
+  }
+
+  return {
+    workflow: "share",
+    gateDecision: decisionOf(findings),
+    findings,
+    redactedOrFixedPayload: fixedText,
+    uninspectedNotice,
+    checkedAt,
+    inputSha256,
+    engineMode: "deterministic-offline ($0)",
+    scopeNotice: SCOPE_BOUNDARY_NOTICE,
+  };
+}
