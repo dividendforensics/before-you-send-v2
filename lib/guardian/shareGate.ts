@@ -227,8 +227,14 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
   const uninspectedNotice: string[] = [
     "Does not connect to Google Drive or AWS APIs directly; inspects only the pasted JSON, URLs, or config text.",
   ];
+  const normalizedInput: ShareGateInput = {
+    rawPayload: input.rawPayload,
+    creditExpiryIso: input.creditExpiryIso,
+    judgingEndIso: input.judgingEndIso,
+    allowPublicFilenames: input.allowPublicFilenames ?? "",
+  };
   const checkedAt = nowIso ?? new Date().toISOString();
-  const inputSha256 = sha256Hex(canonicalStringify(input));
+  const inputSha256 = sha256Hex(canonicalStringify(normalizedInput));
 
   let fixedText = input.rawPayload;
 

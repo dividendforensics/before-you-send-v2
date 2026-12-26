@@ -82,6 +82,14 @@ export function verifyApproval(report: GuardianReport, approval: ApprovalRecord)
     };
   }
 
+  if (typeof approval.approvedAt !== "string" || !approval.approvedAt.trim()) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: "Approval record is missing a valid approvedAt timestamp.",
+    };
+  }
+
   const expectedBase = {
     workflow: approval.workflow,
     reportInputSha256: approval.reportInputSha256,

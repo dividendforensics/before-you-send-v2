@@ -12,7 +12,7 @@ export function renderGuardianReceiptPng(report: GuardianReport, record: Approva
   if (typeof document === "undefined") return "";
   const canvas = document.createElement("canvas");
   canvas.width = 1200;
-  canvas.height = 640;
+  canvas.height = 670;
   const ctx = canvas.getContext("2d");
   if (!ctx) return "";
 
@@ -29,10 +29,10 @@ export function renderGuardianReceiptPng(report: GuardianReport, record: Approva
 
   // Subtle card surface
   ctx.fillStyle = "#111c33";
-  ctx.fillRect(40, 40, 1120, 560);
+  ctx.fillRect(40, 40, 1120, 590);
   ctx.strokeStyle = "#334155";
   ctx.lineWidth = 2;
-  ctx.strokeRect(40, 40, 1120, 560);
+  ctx.strokeRect(40, 40, 1120, 590);
 
   // Top accent bar
   ctx.fillStyle = accent;
@@ -103,14 +103,14 @@ export function renderGuardianReceiptPng(report: GuardianReport, record: Approva
     if (report.findings.length > 5) {
       ctx.fillStyle = "#94a3b8";
       ctx.font = "15px system-ui, -apple-system, Segoe UI, sans-serif";
-      ctx.fillText(`+ ${report.findings.length - 5} additional finding(s) recorded in JSON audit log.`, 84, 560);
+      ctx.fillText(`+ ${report.findings.length - 5} additional finding(s) recorded in JSON audit log.`, 84, 562);
     }
   }
 
   // Scope boundary footer
   ctx.fillStyle = "#64748b";
   ctx.font = "14px system-ui, -apple-system, Segoe UI, sans-serif";
-  ctx.fillText(truncate(`Scope: ${report.scopeNotice}`, 128), 84, 582);
+  ctx.fillText(truncate(`Scope: ${report.scopeNotice}`, 128), 84, 602);
 
   return canvas.toDataURL("image/png");
 }

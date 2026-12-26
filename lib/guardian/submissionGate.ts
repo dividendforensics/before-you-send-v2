@@ -31,7 +31,10 @@ function normalizeCompId(raw: string): string {
 function parseExistingIdRecords(raw: string): Array<{ compId: string; project: string; raw: string }> {
   return splitList(raw).map((entry) => {
     const colon = entry.lastIndexOf(":");
-    if (colon > 0 && !entry.slice(colon).startsWith("//")) {
+    const isProtocolColon =
+      colon > 0 &&
+      (entry.slice(colon + 1, colon + 3) === "//" || /^https?$/i.test(entry.slice(0, colon)));
+    if (colon > 0 && !isProtocolColon) {
       return {
         compId: normalizeCompId(entry.slice(0, colon)),
         project: entry.slice(colon + 1).trim(),
@@ -40,6 +43,22 @@ function parseExistingIdRecords(raw: string): Array<{ compId: string; project: s
     }
     return { compId: normalizeCompId(entry), project: "", raw: entry };
   });
+}
+
+function idsMatch(targetCompId: string, existingCompId: string): boolean {
+  if (!targetCompId || !existingCompId) return false;
+  if (targetCompId === existingCompId) return true;
+  // Extract exact UUID tokens if present in URLs/slugs
+  const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  const u1 = targetCompId.match(uuidRe)?.[0];
+  const u2 = existingCompId.match(uuidRe)?.[0];
+  if (u1 && u2) return u1 === u2;
+  // Match exact path segment equality ONLY when one is a URL and the other is a full slug/UUID token
+  const segs1 = targetCompId.split("/").filter((s) => s.length >= 8);
+  const segs2 = existingCompId.split("/").filter((s) => s.length >= 8);
+  if (targetCompId.includes("/") && !existingCompId.includes("/") && segs1.includes(existingCompId)) return true;
+  if (existingCompId.includes("/") && !targetCompId.includes("/") && segs2.includes(targetCompId)) return true;
+  return false;
 }
 
 export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIso?: string): GuardianReport {
@@ -54,13 +73,13 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
   let fixedTitle = input.youtubeTitle;
   let fixedDesc = input.youtubeDescription;
 
-  // 1. Duplicate entry check (matches by unique competition ID/URL even if display name differs, OR count >= max)
+  // 1. Duplicate entry check (matches by exact unique competition ID/URL/UUID segment even if display name differs, OR count >= max)
   const existing = splitList(input.existingSubmissions);
   const maxEntries = Number.isFinite(input.maxEntriesPerPerson) && input.maxEntriesPerPerson >= 1 ? Math.floor(input.maxEntriesPerPerson) : 1;
   const targetCompId = normalizeCompId(input.competitionId || "");
   const idRecords = parseExistingIdRecords(input.existingSubmissionIds || "");
   const matchedIdRecords = targetCompId
-    ? idRecords.filter((rec) => rec.compId && (rec.compId === targetCompId || rec.compId.includes(targetCompId) || targetCompId.includes(rec.compId)))
+    ? idRecords.filter((rec) => idsMatch(targetCompId, rec.compId))
     : [];
 
   if (matchedIdRecords.length > 0 && matchedIdRecords.length >= maxEntries) {

@@ -183,6 +183,11 @@ export function evaluateEmailGate(input: EmailGateInput, nowIso?: string): Guard
   }
 
   // 6. Quote-Locked factual contradiction check using v1 offline engine
+  let fixedSubject = input.subject;
+  const redSub = redactSensitiveText(fixedSubject);
+  if (redSub.count > 0) {
+    fixedSubject = redSub.redacted;
+  }
   let fixedBody = input.body;
   const red = redactSensitiveText(fixedBody);
   if (red.count > 0) {
@@ -225,7 +230,7 @@ export function evaluateEmailGate(input: EmailGateInput, nowIso?: string): Guard
   const fixedPayload = [
     `From: ${input.senderEmail}`,
     `To: ${input.recipients}`,
-    `Subject: ${input.subject}`,
+    `Subject: ${fixedSubject}`,
     attachments.filter((f) => !RISKY_ATTACHMENT_PATTERN.test(f)).length > 0
       ? `Safe Attachments: ${attachments.filter((f) => !RISKY_ATTACHMENT_PATTERN.test(f)).join(", ")}`
       : `Safe Attachments: (none)`,

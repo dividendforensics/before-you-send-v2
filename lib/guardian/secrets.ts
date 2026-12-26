@@ -65,7 +65,7 @@ const STRATEGY_MARKERS: RegExp[] = [
 const OUID_PATTERN = /[?&]ouid=[A-Za-z0-9_-]+/gi;
 const PHONE_PATTERN = /\b(?:\+?82[- ]?10|01[016789])[- ]?\d{3,4}[- ]?\d{4}\b/g;
 const CARD_CANDIDATE_PATTERN = /\b(?:\d{4}[ -]?){3}\d{4}\b/g;
-const BASE64_CANDIDATE_RE = /\b[A-Za-z0-9+/]{24,256}={0,2}\b/g;
+const BASE64_CANDIDATE_RE = /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,256}={0,2}(?![A-Za-z0-9+/=])/g;
 const URL_ENC_CANDIDATE_RE = /(?:[A-Za-z0-9_.~-]|%[0-9A-Fa-f]{2}){20,256}/g;
 
 /** Standard Luhn checksum for payment card candidate validation. */

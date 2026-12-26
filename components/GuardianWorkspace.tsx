@@ -225,11 +225,12 @@ export default function GuardianWorkspace() {
   async function applyAutoFix(wf: GuardianWorkflow) {
     setAppliedAutoFix((prev) => ({ ...prev, [wf]: true }));
     if (wf === "email") {
+      const nextSubject = redactSensitiveText(email.subject).redacted;
       const nextBody = redactSensitiveText(email.body).redacted;
-      const nextEmail: EmailGateInput = { ...email, body: nextBody };
+      const nextEmail: EmailGateInput = { ...email, subject: nextSubject, body: nextBody };
       setEmail(nextEmail);
       await runCheck("email", nextEmail);
-      flash("Auto-redacted secrets/PII and re-ran check.");
+      flash("Auto-redacted secrets/PII in subject & body and re-ran check.");
     } else if (wf === "share") {
       const stripped = stripOuidParams(share.rawPayload).cleaned;
       const nextPayload = redactSensitiveText(stripped).redacted;

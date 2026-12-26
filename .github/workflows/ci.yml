@@ -23,7 +23,7 @@ jobs:
       - name: Anti-False-Green tests and hygiene scan
         run: node scripts/verify_v2.mjs
 
-      - name: 60-case balanced FP/FN offline evaluation
+      - name: 100-case balanced FP/FN offline evaluation
         run: node --experimental-strip-types scripts/eval_guardian.mjs
 
       - name: Next.js production build

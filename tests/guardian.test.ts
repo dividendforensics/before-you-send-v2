@@ -519,3 +519,77 @@ test("submission gate handles PT (-08:00) vs KST (+09:00) deadline boundaries pr
   assert.equal(evaluateSubmissionGate({ ...base, nowIso: "2027-01-16T15:00:00+09:00" }).gateDecision, "REVIEW");
   assert.equal(evaluateSubmissionGate({ ...base, nowIso: "2027-01-16T17:01:00+09:00" }).gateDecision, "HOLD");
 });
+
+test("audit PoC #1: bare https:// URLs and short prefix IDs must NOT falsely collide in submissionGate", () => {
+  const base = {
+    ...SUBMISSION_PRESET,
+    competitionName: "Different Event",
+    existingSubmissions: "",
+    maxEntriesPerPerson: 1,
+    nowIso: "2027-01-01T00:00:00Z",
+    buildWindowStartIso: "",
+    deadlineIso: "2027-01-20T00:00:00Z",
+    preKickoffCodeRule: "allowed" as const,
+    youtubeTitle: "Demo",
+    youtubeDescription: "Clean",
+    requiredHashtag: "",
+    videoDurationSec: 60,
+    freeCreditExpiryIso: "",
+    judgingEndIso: "",
+    hasLicense: true,
+  };
+  const bareUrlRep = evaluateSubmissionGate({
+    ...base,
+    competitionId: "https://example.org/events/beta-2027",
+    existingSubmissionIds: "https://other.org/events/alpha-2026",
+  });
+  assert.equal(bareUrlRep.findings.some((f) => f.ruleId === "SUBMISSION_DUPLICATE_ENTRY"), false, "bare https:// URLs must not collide");
+
+  const prefixRep = evaluateSubmissionGate({
+    ...base,
+    competitionId: "jam-2027",
+    existingSubmissionIds: "jam-2:OldApp",
+  });
+  assert.equal(prefixRep.findings.some((f) => f.ruleId === "SUBMISSION_DUPLICATE_ENTRY"), false, "short prefix jam-2 must not match jam-2027");
+});
+
+test("audit PoC #2: emailGate redacts secrets in subject as well as body", () => {
+  const synthKey = ["sk", "demo", "notreal00112233445566"].join("-");
+  const rep = evaluateEmailGate({
+    senderEmail: "dev@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    subject: `Key handoff ${synthKey}`,
+    body: "Please review.",
+    attachments: "",
+    sourceFacts: "",
+    spendApproved: false,
+  });
+  assert.equal(rep.gateDecision, "HOLD");
+  assert.equal(rep.redactedOrFixedPayload.includes(synthKey), false, "subject secret must be redacted in fixedPayload");
+});
+
+test("audit PoC #3: padded Base64 secret redaction leaves zero dangling '=' characters", () => {
+  const synthKey = ["sk", "demo", "notreal00112233445566"].join("-");
+  const b64 = Buffer.from(synthKey, "utf8").toString("base64");
+  assert.ok(b64.endsWith("="), "sanity check: test vector must have trailing '=' padding");
+  const red = redactSensitiveText(`token=${b64} done`);
+  assert.equal(red.redacted, "token=[REDACTED_SECRET_OBFUSCATED_ENCODING] done");
+});
+
+test("audit PoC #4: ShareGate inputSha256 is invariant to omitted vs empty allowPublicFilenames, and empty approvedAt is rejected", () => {
+  const rOmitted = evaluateShareGate({ rawPayload: "hello", creditExpiryIso: "", judgingEndIso: "" }, "2026-12-26T00:00:00Z");
+  const rEmpty = evaluateShareGate({ rawPayload: "hello", creditExpiryIso: "", judgingEndIso: "", allowPublicFilenames: "" }, "2026-12-26T00:00:00Z");
+  assert.equal(rOmitted.inputSha256, rEmpty.inputSha256, "omitted allowPublicFilenames must hash identically to empty string");
+
+  const blankApprovedAt = createApproval(rEmpty, {
+    acknowledgedFindingIds: [],
+    appliedAutoFix: false,
+    reviewerNote: "",
+    scopeBoundaryAck: true,
+    approvedAt: "   ",
+  });
+  const check = verifyApproval(rEmpty, blankApprovedAt);
+  assert.equal(check.ok, false);
+  if (!check.ok) assert.equal(check.code, "ERR_APPROVAL_TAMPERED");
+});
