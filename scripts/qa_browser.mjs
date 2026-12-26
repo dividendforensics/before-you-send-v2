@@ -267,6 +267,48 @@ try {
   console.log(`DIRECT_HTTP_MISSING_HMAC_TOKEN status=${noTokExec.status} executed=${noTokExec.body.executed} code=${noTokExec.body.code}`);
   check(noTokExec.status === 403 && noTokExec.body.executed === false && noTokExec.body.code === "ERR_INVALID_SERVER_TOKEN", "Missing HMAC checkToken was not blocked!");
 
+  // Live HTTP rate-limit check: 400 requests across 250 distinct IPs must ALL return HTTP 200 (no global cap),
+  // and 301st request from a single IP must return HTTP 429 with numeric Retry-After header.
+  const rlPayload = JSON.stringify({
+    workflow: "email",
+    payload: {
+      senderEmail: "dev@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "team@northwind.example",
+      subject: "RL check",
+      body: "Clean text.",
+      attachments: "",
+      sourceFacts: "",
+      spendApproved: false,
+    },
+  });
+  let multiIpOk = 0;
+  for (let i = 0; i < 400; i += 1) {
+    const res = await fetch(`${URL}/api/guardian`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": `10.20.0.${(i % 250) + 1}` },
+      body: rlPayload,
+    });
+    if (res.status === 200) multiIpOk += 1;
+  }
+  check(multiIpOk === 400, `Expected 400/400 HTTP 200 across 250 IPs, got ${multiIpOk}`);
+  let singleIpLastStatus = 0;
+  let singleIpRetryAfter = "";
+  for (let i = 0; i < 301; i += 1) {
+    const res = await fetch(`${URL}/api/guardian`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-forwarded-for": "10.99.99.99" },
+      body: rlPayload,
+    });
+    singleIpLastStatus = res.status;
+    if (i === 300) singleIpRetryAfter = res.headers.get("retry-after") || "";
+  }
+  check(
+    singleIpLastStatus === 429 && Number(singleIpRetryAfter) >= 1,
+    `Expected HTTP 429 with Retry-After >= 1 on 301st single-IP request, got status=${singleIpLastStatus} Retry-After=${singleIpRetryAfter}`,
+  );
+  console.log(`LIVE_RATE_LIMIT multiIp250_400=${multiIpOk}/400 singleIp301=${singleIpLastStatus} retryAfter=${singleIpRetryAfter}`);
+
   // Mutate 1 field after approval -> approval MUST be revoked!
   await dPage.locator("#em-recipients").fill("tampered@external-partner.test");
   await dPage.locator('[data-testid="approval-revoked"]').waitFor({ state: "visible" });

@@ -6,7 +6,7 @@ import {
   evaluateSubmissionGate,
 } from "@/lib/guardian/index.ts";
 import { issueServerCheckToken, ServerSecretUnconfiguredError } from "@/lib/guardian/serverToken.ts";
-import { allowAi, clientIp } from "@/lib/rate-limit.ts";
+import { allowGuardian, clientIp } from "@/lib/rate-limit.ts";
 
 const MAX_BODY_BYTES = 128 * 1024;
 
@@ -79,10 +79,12 @@ async function readBoundedJson(req: NextRequest): Promise<{ ok: true; data: unkn
 export async function POST(req: NextRequest) {
   try {
     const ip = clientIp(req);
-    if (allowAi(`guardian:${ip}`) !== "ok") {
+    const rl = allowGuardian(`guardian:${ip}`);
+    if (!rl.allowed) {
+      const msg = `Too many safety checks from this IP. Try again in ${rl.retryAfterSec}s.`;
       return NextResponse.json(
-        { error: "Rate limit exceeded. Try again shortly.", message: "Rate limit exceeded. Try again shortly." },
-        { status: 429 },
+        { error: msg, message: msg, code: "ERR_RATE_LIMITED", retryAfterSec: rl.retryAfterSec },
+        { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } },
       );
     }
 

@@ -230,6 +230,17 @@ export default function GuardianWorkspace() {
       });
       const data = await safeReadJson(res);
       if (!res.ok || !data) {
+        if (res.status === 429) {
+          const hdrRetry = Number(res.headers.get("Retry-After") ?? "0");
+          const bodyRetry = Number(data?.retryAfterSec ?? 0);
+          const sec = Number.isFinite(bodyRetry) && bodyRetry > 0 ? Math.ceil(bodyRetry) : Number.isFinite(hdrRetry) && hdrRetry > 0 ? Math.ceil(hdrRetry) : 0;
+          setError(
+            sec > 0
+              ? `Too many safety checks from this IP. Try again in ${sec}s.`
+              : (data?.message as string) || (data?.error as string) || "Too many safety checks. Try again shortly.",
+          );
+          return false;
+        }
         const msg =
           (data?.message as string) ||
           (data?.error as string) ||
@@ -477,6 +488,9 @@ export default function GuardianWorkspace() {
         }),
       });
       const parsed = await safeReadJson(res);
+      const retryHdr = Number(res.headers.get("Retry-After") ?? "0");
+      const retryBody = Number(parsed?.retryAfterSec ?? 0);
+      const retrySec = Number.isFinite(retryBody) && retryBody > 0 ? Math.ceil(retryBody) : Number.isFinite(retryHdr) && retryHdr > 0 ? Math.ceil(retryHdr) : 0;
       const body: ExecutionResult = parsed
         ? {
             ok: Boolean(parsed.ok),
@@ -484,7 +498,10 @@ export default function GuardianWorkspace() {
             executionMode: "dry-run-local (no external SMTP/Drive/portal call)",
             workflow: wf,
             code: parsed.code as ExecutionResult["code"],
-            message: String(parsed.message || parsed.error || `HTTP ${res.status}`),
+            message:
+              res.status === 429 && retrySec > 0
+                ? `Too many execution checks from this IP. Try again in ${retrySec}s.`
+                : String(parsed.message || parsed.error || `HTTP ${res.status}`),
             expectedInputSha256: parsed.expectedInputSha256 as string | undefined,
             actualInputSha256: parsed.actualInputSha256 as string | undefined,
             receiptSha256: parsed.receiptSha256 as string | undefined,
@@ -496,7 +513,10 @@ export default function GuardianWorkspace() {
             executed: false,
             executionMode: "dry-run-local (no external SMTP/Drive/portal call)",
             workflow: wf,
-            message: `Server returned non-JSON response (HTTP ${res.status}).`,
+            message:
+              res.status === 429 && retrySec > 0
+                ? `Too many execution checks from this IP. Try again in ${retrySec}s.`
+                : `Server returned non-JSON response (HTTP ${res.status}).`,
           };
       setExecResults((prev) => ({ ...prev, [wf]: { status: res.status, body } }));
     } catch (err) {

@@ -31,9 +31,57 @@ export function allowAi(ip: string, windowMs = WINDOW_MS): Allowance {
   return "ok";
 }
 
-/** Kept for tests and callers that only need yes or no. */
+// Keep for tests and callers that only need yes or no.
 export function allow(ip: string): boolean {
   return allowAi(ip) === "ok";
+}
+
+// Dedicated in-memory rate limiter for deterministic $0 Guardian routes.
+// Isolated from Bedrock's allowAi() store and intentionally has NO global/total cap,
+// so traffic from many visitors/judges never blocks a new visitor or drains Bedrock quota.
+const guardianHits = new Map<string, number[]>();
+const GUARDIAN_PER_IP = () => num("GUARDIAN_RATE_LIMIT_PER_IP", 300);
+
+export interface GuardianRateResult {
+  allowed: boolean;
+  retryAfterSec: number;
+  remaining: number;
+  limit: number;
+}
+
+export function allowGuardian(ip: string, windowMs = WINDOW_MS): GuardianRateResult {
+  const now = Date.now();
+  const limit = GUARDIAN_PER_IP();
+  const recent = (guardianHits.get(ip) ?? []).filter((t) => now - t < windowMs);
+  if (recent.length >= limit) {
+    guardianHits.set(ip, recent);
+    const oldest = recent[0] ?? now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    return { allowed: false, retryAfterSec, remaining: 0, limit };
+  }
+  recent.push(now);
+  guardianHits.set(ip, recent);
+  if (guardianHits.size > 10000) {
+    for (const [k, times] of guardianHits) {
+      const pruned = times.filter((t) => now - t < windowMs);
+      if (pruned.length === 0) guardianHits.delete(k);
+      else guardianHits.set(k, pruned);
+    }
+    if (guardianHits.size > 20000) {
+      const excess = guardianHits.size - 20000;
+      let removed = 0;
+      for (const k of guardianHits.keys()) {
+        guardianHits.delete(k);
+        removed += 1;
+        if (removed >= excess) break;
+      }
+    }
+  }
+  return { allowed: true, retryAfterSec: 0, remaining: Math.max(0, limit - recent.length), limit };
+}
+
+export function _resetGuardianRateLimitForTests(): void {
+  guardianHits.clear();
 }
 
 /**

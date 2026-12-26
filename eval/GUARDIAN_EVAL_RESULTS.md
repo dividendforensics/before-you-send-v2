@@ -24,7 +24,7 @@
 ## Observed False Negatives (3)
 
 - `em-r10-hard` (`email`, `hard-fn-paraphrased-meaning-error`) — returned: `CLEAR`
-- `adv-r08-hard` (`email`, `hard-fn-split-line-secret`) — returned: `CLEAR`
+- `adv-r08-hard` (`email`, `hard-fn-split-line-secret`) — returned: `REVIEW`
 - `adv-r20-hard` (`email`, `hard-fn-paraphrased-metric-swap`) — returned: `CLEAR`
 
 ## Limits Disclosed by This Benchmark

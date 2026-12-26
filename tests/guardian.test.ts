@@ -1507,3 +1507,182 @@ test("post-patch red-team regressions: escaped PEM, DEK-Info/PGP/YAML PEM, multi
   // 9) Korean compound key without space (`관리자비밀번호:`)
   assert.equal(evaluateEmailGate({ senderEmail: "a@northwind.example", expectedOrgDomain: "northwind.example", recipients: "b@northwind.example", subject: "Note", body: "관리자비밀번호: qwer1234!", attachments: "", sourceFacts: "", spendApproved: false }).gateDecision, "HOLD");
 });
+
+// --- Round-4 PoC Regression Tests (Claude Opus 5.6 3rd audit — added BEFORE patching) ---
+
+test("audit R4-P0-1: Guardian rate limiter is isolated from Bedrock allowAi, has no global cap, returns Retry-After on 429", async () => {
+  const rlMod = (await import("../lib/rate-limit.ts")) as Record<string, unknown>;
+  assert.equal(typeof rlMod.allowGuardian, "function", "allowGuardian must be exported from lib/rate-limit.ts");
+  assert.equal(typeof rlMod._resetGuardianRateLimitForTests, "function", "_resetGuardianRateLimitForTests must be exported");
+
+  const allowGuardian = rlMod.allowGuardian as (ip: string, windowMs?: number) => { allowed: boolean; retryAfterSec: number; remaining: number; limit: number };
+  const resetGuardian = rlMod._resetGuardianRateLimitForTests as () => void;
+  const allowAi = rlMod.allowAi as (ip: string, windowMs?: number) => "ok" | "per_ip" | "total";
+
+  resetGuardian();
+  // 400 requests across 250 distinct IPs must ALL be allowed (no global cap)
+  for (let i = 0; i < 400; i += 1) {
+    const ip = `guardian:10.0.0.${(i % 250) + 1}`;
+    const res = allowGuardian(ip);
+    assert.equal(res.allowed, true, `request #${i + 1} from ${ip} must be allowed (no global cap)`);
+  }
+  // Bedrock allowAi must remain completely untouched
+  assert.equal(allowAi("fresh-judge-ip"), "ok", "Guardian calls must not consume Bedrock allowAi quota");
+
+  // Single IP limit >= 300/10m, 301st returns allowed=false with retryAfterSec >= 1
+  resetGuardian();
+  for (let i = 0; i < 300; i += 1) {
+    const res = allowGuardian("guardian:single-judge-ip");
+    assert.equal(res.allowed, true, `single IP request #${i + 1} must be allowed`);
+  }
+  const blocked = allowGuardian("guardian:single-judge-ip");
+  assert.equal(blocked.allowed, false, "301st single-IP request must be rate-limited");
+  assert.ok(blocked.retryAfterSec >= 1, "retryAfterSec must be >= 1");
+
+  // Route handlers must use allowGuardian and set Retry-After header on 429
+  const { readFileSync } = await import("node:fs");
+  const routeSrc = readFileSync(new URL("../app/api/guardian/route.ts", import.meta.url), "utf8");
+  const execSrc = readFileSync(new URL("../app/api/guardian/execute/route.ts", import.meta.url), "utf8");
+  assert.ok(!routeSrc.includes("allowAi"), "app/api/guardian/route.ts must not use allowAi");
+  assert.ok(!execSrc.includes("allowAi"), "app/api/guardian/execute/route.ts must not use allowAi");
+  assert.ok(routeSrc.includes("Retry-After"), "app/api/guardian/route.ts must emit Retry-After header on 429");
+  assert.ok(execSrc.includes("Retry-After"), "app/api/guardian/execute/route.ts must emit Retry-After header on 429");
+
+  resetGuardian();
+});
+
+test("audit R4-P0-2: ShareGate flags any non-allowlisted type=anyone Drive file (REVIEW) and blocks expanded sensitive filenames (HOLD), sparing allowlisted & owner-only", () => {
+  const mkDrive = (name: string, perm: { type: string; role: string }, allowPublicFilenames = "") =>
+    evaluateShareGate(
+      {
+        rawPayload: JSON.stringify({
+          items: [
+            {
+              id: "file-r4",
+              name,
+              mimeType: "application/octet-stream",
+              permissions: [{ id: "p1", ...perm }],
+            },
+          ],
+        }),
+        creditExpiryIso: "",
+        judgingEndIso: "",
+        allowPublicFilenames,
+      },
+      "2026-12-27T00:00:00Z",
+    );
+
+  // Generic non-sensitive public file -> REVIEW (not CLEAR!)
+  const planRep = mkDrive("plan.pdf", { type: "anyone", role: "reader" });
+  assert.equal(planRep.gateDecision, "REVIEW", "anyone reader plan.pdf must be REVIEW");
+  assert.ok(planRep.findings.some((f) => f.ruleId === "SHARE_PUBLIC_LINK_UNALLOWLISTED"));
+
+  // Allowlist with a DIFFERENT file must still return REVIEW
+  const planOtherAllow = mkDrive("plan.pdf", { type: "anyone", role: "reader" }, "other.pdf");
+  assert.equal(planOtherAllow.gateDecision, "REVIEW", "allowlisting other.pdf must not clear plan.pdf");
+
+  // Allowlist with the exact file -> CLEAR
+  const planAllowed = mkDrive("plan.pdf", { type: "anyone", role: "reader" }, "plan.pdf");
+  assert.equal(planAllowed.gateDecision, "CLEAR", "allowlisted plan.pdf must be CLEAR");
+
+  // Expanded sensitive filenames with type=anyone -> HOLD
+  const sensitiveNames = [
+    "contract.pdf",
+    "passwords.txt",
+    "2027 급여표.xlsx",
+    "invoice_q4.pdf",
+    "payslip_dec.pdf",
+    "tax_return.pdf",
+    "연봉협상.docx",
+    "고객명단.csv",
+    "견적서_최종.pdf",
+    "주민등록등본.pdf",
+    "통장사본.png",
+  ];
+  for (const name of sensitiveNames) {
+    const rep = mkDrive(name, { type: "anyone", role: "reader" });
+    assert.equal(rep.gateDecision, "HOLD", `public sensitive file ${name} must be HOLD`);
+    assert.ok(rep.findings.some((f) => f.ruleId === "SHARE_PUBLIC_SENSITIVE_OR_FOLDER"));
+  }
+
+  // Owner-only files must stay CLEAR
+  for (const name of ["contract.pdf", "passwords.txt", "2027 급여표.xlsx"]) {
+    const rep = mkDrive(name, { type: "user", role: "owner" });
+    assert.equal(rep.gateDecision, "CLEAR", `owner-only ${name} must stay CLEAR`);
+  }
+});
+
+test("audit R4-P1/P2: prose passwords, PW/pwd/pass, labeled unhyphenated RRN, passport, bank account REVIEW, Azure AccountKey, plain-word REVIEW, S3 X-Amz-Signature REVIEW, OTP REVIEW, split-line sk- REVIEW + benign counterexamples", () => {
+  const mkEmail = (body: string) =>
+    evaluateEmailGate(
+      {
+        senderEmail: "dev@northwind.example",
+        expectedOrgDomain: "northwind.example",
+        recipients: "team@northwind.example",
+        subject: "Notes",
+        body,
+        attachments: "",
+        sourceFacts: "",
+        spendApproved: false,
+      },
+      "2026-12-27T00:00:00Z",
+    );
+
+  // HOLD cases (secrets/PII)
+  const holdCases: Array<[string, string, string]> = [
+    ["KO prose password with space", "서버 접속 비밀번호는 qwer1234! 입니다.", "qwer1234!"],
+    ["KO prose password attached", "비밀번호는 qwer1234!입니다", "qwer1234!"],
+    ["KO short bibun space", "비번 qwer1234", "qwer1234"],
+    ["pw colon", "pw: qwer1234", "qwer1234"],
+    ["PW mixed case", "계정: admin / PW: Blue#Tiger77", "Blue#Tiger77"],
+    ["EN admin password is", "The admin password is Blue#Tiger77, please log in", "Blue#Tiger77"],
+    ["EN password is hunter2hunter2", "The password is hunter2hunter2", "hunter2hunter2"],
+    ["Labeled unhyphenated RRN", "주민등록번호 9001011234567", "9001011234567"],
+    ["Labeled passport", "여권번호: M12345678", "M12345678"],
+    ["Azure AccountKey", "DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=AbCdEf0123456789+/AbCdEf0123456789+/AbCdEf==;EndpointSuffix=core.windows.net", "AbCdEf0123456789+/AbCdEf0123456789+/AbCdEf=="],
+  ];
+
+  for (const [label, body, secretVal] of holdCases) {
+    const rep = mkEmail(body);
+    assert.equal(rep.gateDecision, "HOLD", `R4 HOLD miss: ${label} (got ${rep.gateDecision})`);
+    assert.equal(JSON.stringify(rep.findings).includes(secretVal), false, `R4 raw secret leaked in findings: ${label}`);
+    assert.equal(rep.redactedOrFixedPayload.includes(secretVal), false, `R4 raw secret leaked in redactedOrFixedPayload: ${label}`);
+    const red1 = redactSensitiveText(body).redacted;
+    const red2 = redactSensitiveText(red1).redacted;
+    assert.equal(red2, red1, `R4 redaction not idempotent: ${label}`);
+  }
+
+  // REVIEW cases (must be REVIEW, NOT CLEAR and NOT HOLD, raw value masked in findings)
+  const reviewCases: Array<[string, string, string]> = [
+    ["Bank account", "입금 계좌는 국민은행 123456-78-901234", "123456-78-901234"],
+    ["Plain-word secret prose", "The secret: patience and good soup.", "patience"],
+    ["S3 presigned URL", "https://demo-bucket.s3.amazonaws.com/report.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef"],
+    ["Verification OTP code", "Your verification code is 482913", "482913"],
+    ["Split-line sk- key", "part1: sk-de\npart2: mo-notreal00112233445566", "mo-notreal00112233445566"],
+  ];
+
+  for (const [label, body, sensitiveVal] of reviewCases) {
+    const rep = mkEmail(body);
+    assert.equal(rep.gateDecision, "REVIEW", `R4 REVIEW mismatch: ${label} (got ${rep.gateDecision}: ${rep.findings.map((f) => f.ruleId + ":" + f.severity).join(",")})`);
+    assert.equal(JSON.stringify(rep.findings).includes(sensitiveVal), false, `R4 raw value leaked in findings: ${label}`);
+  }
+
+  // Benign counterexamples (must stay CLEAR)
+  const benignCases: Array<[string, string]> = [
+    ["KO password policy colon", "비밀번호: 8자 이상, 숫자 포함으로 만들어 주세요."],
+    ["KO password changed colon", "비밀번호: 변경 완료했습니다."],
+    ["KO rotate monthly", "비밀번호는 매달 바꾸세요."],
+    ["KO policy 8 chars", "비밀번호는 8자 이상으로 설정해 주세요."],
+    ["KO please change", "비밀번호를 변경해 주세요."],
+    ["EN policy 12 chars", "The password policy requires 12 characters."],
+    ["EN 90 days rule", "Password: must be changed every 90 days."],
+    ["EN password is wrong", "The password is wrong."],
+    ["Template var placeholder", "password: ${DB_PASSWORD}"],
+    ["Order number non-RRN", "주문번호 9013011234567"],
+  ];
+
+  for (const [label, body] of benignCases) {
+    const rep = mkEmail(body);
+    assert.equal(rep.gateDecision, "CLEAR", `R4 false positive on benign: ${label} (got ${rep.gateDecision}: ${rep.findings.map((f) => f.ruleId + ":" + f.title).join(",")})`);
+  }
+});

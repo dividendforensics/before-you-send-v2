@@ -262,7 +262,7 @@ export function evaluateSubmissionGate(rawInput: SubmissionGateInput, nowOverrid
       id: `sub-sec-${secIdx}`,
       workflow: "submission",
       ruleId: "SUBMISSION_SECRET_OR_PII",
-      severity: "block",
+      severity: hit.severity ?? "block",
       title: hit.label,
       evidence: hit.kind === "secret" || hit.kind === "pii" ? maskSensitiveEvidence(hit) : hit.match,
       explanation: "Submission titles, descriptions, or metadata must not contain credentials, API keys, PII, or internal markers.",

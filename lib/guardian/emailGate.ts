@@ -270,7 +270,7 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
   const combinedForSecrets = [input.senderEmail, input.recipients, input.subject, input.body, input.attachments].join("\n");
   const sensitiveHits = detectSensitiveItems(combinedForSecrets);
   const hasSecretOrStrategy = sensitiveHits.some(
-    (h) => h.kind === "secret" || h.kind === "pii" || h.kind === "strategy",
+    (h) => (h.kind === "secret" || h.kind === "pii" || h.kind === "strategy") && h.severity !== "warn",
   );
   let secIdx = 0;
   for (const hit of sensitiveHits) {
@@ -295,7 +295,7 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
       id: `em-sec-${secIdx}`,
       workflow: "email",
       ruleId: "EMAIL_SECRET_OR_PII",
-      severity: "block",
+      severity: hit.severity ?? "block",
       title: hit.label,
       evidence: hit.kind === "secret" || hit.kind === "pii" ? maskSensitiveEvidence(hit) : hit.match,
       explanation:

@@ -8,6 +8,7 @@ export interface SensitiveHit {
   label: string;
   match: string;
   kind: "secret" | "pii" | "strategy" | "url_param";
+  severity?: "block" | "warn";
 }
 
 // Strips zero-width, bidi control, soft hyphen, variation selector, and Unicode format characters.
@@ -175,16 +176,57 @@ const API_KEY_PATTERNS: Array<{
     regex: JWT_RE,
     validate: isValidJwtHeader,
   },
+  {
+    ruleId: "SECRET_AZURE_KEY",
+    label: "Azure storage / SAS account key",
+    regex: /(?<![A-Za-z0-9_])(?:AccountKey|SharedAccessKey)[ \t]*=[ \t]*[A-Za-z0-9+/=_-]{24,128}/gi,
+    validate: (m) => {
+      const val = m.replace(/^(?:AccountKey|SharedAccessKey)[ \t]*=[ \t]*/i, "");
+      return !isExactPlaceholder(val);
+    },
+    replaceValueOnly: (m) =>
+      m.replace(/^((?:AccountKey|SharedAccessKey)[ \t]*=[ \t]*)[A-Za-z0-9+/=_-]{24,128}/i, "$1[REDACTED_SECRET_AZURE_KEY]"),
+  },
 ];
 
 // Unified credential key-value / env / JSON detector (supports underscore prefixes up to 64 chars,
-// camelCase stems like openaiApiKey / jwtSecret / adminPassword, AWS_SESSION_TOKEN, and values up to 4096 chars).
+// camelCase stems like openaiApiKey / jwtSecret / adminPassword, PW/pwd/pass, AWS_SESSION_TOKEN, and values up to 4096 chars).
 const CRED_ASSIGNMENT_RE =
-  /(?<![A-Za-z0-9_])(["']?)((?:[A-Za-z][A-Za-z0-9_-]{0,63}[_-]?){0,1}(?:api[_-]?key|apikey|secret[_-]?access[_-]?key|secret[_-]?key|secretkey|access[_-]?token|accesstoken|auth[_-]?token|authtoken|refresh[_-]?token|refreshtoken|bearer[_-]?token|session[_-]?token|sessiontoken|private[_-]?key|privatekey|client[_-]?secret|clientsecret|signing[_-]?secret|app[_-]?secret|webhook[_-]?secret|database[_-]?url|connection[_-]?string|db[_-]?pass(?:word)?|passwd|password|secret|token))\1([ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,4096})"|'([^'\r\n]{6,4096})'|([^\s"'`,;]{6,4096}))/gi;
+  /(?<![A-Za-z0-9_])(["']?)((?:[A-Za-z][A-Za-z0-9_-]{0,63}[_-]?){0,1}(?:api[_-]?key|apikey|secret[_-]?access[_-]?key|secret[_-]?key|secretkey|access[_-]?token|accesstoken|auth[_-]?token|authtoken|refresh[_-]?token|refreshtoken|bearer[_-]?token|session[_-]?token|sessiontoken|private[_-]?key|privatekey|client[_-]?secret|clientsecret|signing[_-]?secret|app[_-]?secret|webhook[_-]?secret|database[_-]?url|connection[_-]?string|db[_-]?pass(?:word)?|passwd|password|secret|token)|(?:[A-Za-z][A-Za-z0-9]{0,20}[_-])?(?:pwd|pw|pass))\1([ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,4096})"|'([^'\r\n]{6,4096})'|([^\s"'`,;]{6,4096}))/gi;
 
 // Korean credential assignment detector (supports compound prefixes like `관리자비밀번호: qwer1234!`)
 const KO_CRED_ASSIGNMENT_RE =
   /(?<![가-힣A-Za-z0-9_])(["']?)((?:[가-힣]{0,8})?(?:비밀번호|비번|패스워드|비밀키|인증키|시크릿키?|액세스\s*키|토큰))\1([ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,4096})"|'([^'\r\n]{6,4096})'|([^\s"'`,;]{6,4096}))/g;
+
+// English prose password detector (e.g., `The password is hunter2hunter2`, `The admin password is Blue#Tiger77, please log in`)
+const EN_PROSE_CRED_RE =
+  /(?<![A-Za-z0-9_])((?:(?:admin|root|db|server|wifi|login|account|user|ssh|vpn|temp|temporary|new|current|default|initial)\s+){0,2}(?:password|passcode|passwd|passphrase|secret\s+key|api\s+key|access\s+token))(\s+(?:is|was)\s+)(?:"([^"\r\n]{6,256})"|'([^'\r\n]{6,256})'|([^\s"'`,;!?()[\]{}]{6,256}))/gi;
+
+// Korean prose & space-separated credential detector (e.g., `서버 접속 비밀번호는 qwer1234! 입니다.`, `비밀번호는 qwer1234!입니다`, `비번 qwer1234`)
+const KO_PROSE_CRED_RE =
+  /(?<![가-힣A-Za-z0-9_])((?:[가-힣]{0,8})?(?:비밀번호|비번|패스워드|비밀키|인증키|시크릿키?|액세스\s*키|토큰))((?:은|는|이|가)[ \t]+|[ \t]+)(?:"([^"\r\n]{6,256})"|'([^'\r\n]{6,256})'|([A-Za-z0-9!@#$%^&*_+=~?.-]{6,256}))/g;
+
+// Labeled unhyphenated Korean RRN (only fires when explicit label is present to avoid order-number false positives).
+const LABELED_RRN_UNHYPHENATED_RE =
+  /((?:주민등록번호|주민번호|rrn|resident\s+registration(?:\s+number)?)[ \t]*[:=#]?[ \t]*)(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])([1-8]\d{6})(?!\d)/gi;
+
+// Labeled passport number (only fires when explicit label is present).
+const LABELED_PASSPORT_RE =
+  /((?:여권번호|여권\s*번호|passport(?:\s*(?:no\.?|num(?:ber)?|#))?)[ \t]*[:=#]?[ \t]*)([A-Z]{1,2}\d{7,8})(?![A-Za-z0-9])/gi;
+
+// Labeled Korean bank account number -> REVIEW (warn), not HOLD.
+const LABELED_BANK_ACCOUNT_RE =
+  /((?:국민은행|신한은행|우리은행|하나은행|NH농협|농협|기업은행|IBK|카카오뱅크|토스뱅크|케이뱅크|SC제일은행|씨티은행|수협|우체국|대구은행|부산은행|경남은행|광주은행|전북은행|제주은행|새마을금고|신협|계좌번호|입금\s*계좌|출금\s*계좌|은행\s*계좌|계좌(?:는|은|:))[^\r\n\d]{0,24})((?!01[016789]-)\d{3,6}-\d{2,6}-\d{4,7}(?:-\d{1,3})?)(?!\d)/gi;
+
+// AWS S3 presigned URL signature -> REVIEW (warn).
+const S3_PRESIGNED_RE =
+  /([?&]X-Amz-Signature=)([0-9a-fA-F]{16,128})(?![0-9a-fA-F])/gi;
+
+// Verification / OTP code -> REVIEW (warn).
+const LABELED_OTP_RE =
+  /((?:(?:verification|security|confirmation|login|auth(?:entication)?|one[- ]time|2fa|mfa)\s+code|otp|인증번호|인증\s*코드|보안\s*코드)(?:[ \t]+(?:is|was)[ \t]+|(?:은|는)[ \t]+|[ \t]*[:=][ \t]*))(\d{6,8})(?!\d)/gi;
+
+const GENERIC_PROSE_WARN_KEY_RE = /^(?:secret|token|password|passwd|pass|pwd|pw)$/i;
 
 const PLACEHOLDER_EXACT = new Set([
   "placeholder",
@@ -429,13 +471,28 @@ function runPemPatterns(text: string): boolean {
   return PEM_END_ORPHAN_RE.test(text);
 }
 
-function findCredentialAssignments(text: string): Array<{ full: string; value: string; isKorean: boolean }> {
-  const out: Array<{ full: string; value: string; isKorean: boolean }> = [];
+function isProseWarnCandidate(keyName: string, value: string, sep: string, wasQuoted: boolean, isKorean: boolean): boolean {
+  if (isKorean || wasQuoted || !sep.includes(":")) return false;
+  return GENERIC_PROSE_WARN_KEY_RE.test(keyName.trim()) && /^[a-z]+$/.test(value.trim());
+}
+
+function isStrongProseSecret(val: string, wasQuoted: boolean, requireAsciiLetter: boolean): boolean {
+  const trimmed = val.trim().replace(/\.+$/, "");
+  if (trimmed.length < 6) return false;
+  if (isPlaceholderSecretValue(trimmed, ":", "", wasQuoted, !requireAsciiLetter)) return false;
+  if (wasQuoted) return true;
+  if (!/[A-Za-z]/.test(trimmed)) return false;
+  return /[\d!@#$%^&*_+=~?-]/.test(trimmed);
+}
+
+function findCredentialAssignments(text: string): Array<{ full: string; value: string; isKorean: boolean; severity: "block" | "warn"; label?: string }> {
+  const out: Array<{ full: string; value: string; isKorean: boolean; severity: "block" | "warn"; label?: string }> = [];
 
   const scan = (re: RegExp, isKorean: boolean) => {
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) {
+      const keyName = m[2];
       const sep = m[3];
       const dq = m[4];
       const sq = m[5];
@@ -445,13 +502,75 @@ function findCredentialAssignments(text: string): Array<{ full: string; value: s
       const endIdx = m.index + m[0].length;
       const trailing = text.slice(endIdx, endIdx + 32);
       if (isPlaceholderSecretValue(value, sep, trailing, wasQuoted, isKorean)) continue;
-      out.push({ full: m[0], value, isKorean });
+      const severity: "block" | "warn" = isProseWarnCandidate(keyName, value, sep, wasQuoted, isKorean) ? "warn" : "block";
+      out.push({
+        full: m[0],
+        value,
+        isKorean,
+        severity,
+        label: severity === "warn" ? "Possible secret word in prose (verify manually)" : undefined,
+      });
     }
   };
 
   scan(CRED_ASSIGNMENT_RE, false);
   scan(KO_CRED_ASSIGNMENT_RE, true);
+
+  // English prose passwords (`The password is hunter2hunter2`, `The admin password is Blue#Tiger77`)
+  EN_PROSE_CRED_RE.lastIndex = 0;
+  let em: RegExpExecArray | null;
+  while ((em = EN_PROSE_CRED_RE.exec(text)) !== null) {
+    const dq = em[3];
+    const sq = em[4];
+    const bare = em[5];
+    const wasQuoted = dq !== undefined || sq !== undefined;
+    const rawVal = dq ?? sq ?? bare ?? "";
+    const val = wasQuoted ? rawVal : rawVal.replace(/\.+$/, "");
+    if (!isStrongProseSecret(val, wasQuoted, true)) continue;
+    out.push({ full: em[0], value: val, isKorean: false, severity: "block", label: "Password or secret in prose" });
+  }
+
+  // Korean prose & space-separated credentials (`비밀번호는 qwer1234!입니다`, `비번 qwer1234`)
+  KO_PROSE_CRED_RE.lastIndex = 0;
+  let km: RegExpExecArray | null;
+  while ((km = KO_PROSE_CRED_RE.exec(text)) !== null) {
+    const dq = km[3];
+    const sq = km[4];
+    const bare = km[5];
+    const wasQuoted = dq !== undefined || sq !== undefined;
+    const rawVal = dq ?? sq ?? bare ?? "";
+    const val = wasQuoted ? rawVal : rawVal.replace(/\.+$/, "");
+    if (!isStrongProseSecret(val, wasQuoted, false)) continue;
+    out.push({ full: km[0], value: val, isKorean: true, severity: "block", label: "Korean password or credential in prose" });
+  }
+
   return out;
+}
+
+/** Detects adjacent-line split `sk-` keys (e.g., `part1: sk-de\npart2: mo-notreal...`) as a REVIEW warning. */
+function detectSplitLineSk(text: string): SensitiveHit[] {
+  const lines = text.split(/\r?\n/);
+  const hits: SensitiveHit[] = [];
+  for (let i = 0; i + 1 < lines.length; i += 1) {
+    const cur = lines[i].trimEnd();
+    const nxt = lines[i + 1].trimStart();
+    const headMatch = cur.match(/(?<![A-Za-z0-9-])(sk-[A-Za-z0-9_-]{2,15})$/);
+    if (!headMatch) continue;
+    const tailCleaned = nxt.replace(/^(?:part\s*\d+|line\s*\d+|p\d+)\s*[:=]\s*/i, "");
+    const tailMatch = tailCleaned.match(/^([A-Za-z0-9_-]{8,})/);
+    if (!tailMatch) continue;
+    const joined = headMatch[1] + tailMatch[1];
+    if (/^sk-[A-Za-z0-9_-]{16,}$/.test(joined)) {
+      hits.push({
+        ruleId: "SECRET_SPLIT_LINE_KEY",
+        label: "Possible split-line API key (sk- across newline)",
+        match: joined,
+        kind: "secret",
+        severity: "warn",
+      });
+    }
+  }
+  return hits;
 }
 
 function matchesRawSecretOrCard(decoded: string): string | null {
@@ -543,9 +662,24 @@ export function maskSensitiveEvidence(hit: SensitiveHit): string {
     const tail = digits.slice(-2);
     return `rrn ******-*****${tail} (${digits.length} digits)`;
   }
+  if (hit.ruleId === "PII_PASSPORT_NUMBER") {
+    const clean = hit.match.replace(/\s/g, "");
+    return `passport ****${clean.slice(-2)} (${clean.length} chars)`;
+  }
+  if (hit.ruleId === "PII_BANK_ACCOUNT") {
+    const digits = hit.match.replace(/\D/g, "");
+    return `bank ****-**${digits.slice(-2)} (${digits.length} digits)`;
+  }
+  if (hit.ruleId === "SECRET_OTP_CODE") {
+    const digits = hit.match.replace(/\D/g, "");
+    return `otp ****${digits.slice(-2)} (${digits.length} digits)`;
+  }
+  if (hit.ruleId === "SECRET_SPLIT_LINE_KEY") {
+    return `split sk-…(${hit.match.length} joined chars)`;
+  }
   if (hit.kind === "secret") {
     const len = hit.match.length;
-    if (len <= 6) return `***(${len} chars)`;
+    if (hit.severity === "warn" || len <= 10) return `***(${len} chars)`;
     return `${hit.match.slice(0, 4)}…(${len} chars)`;
   }
   return hit.match;
@@ -589,10 +723,39 @@ export function detectSensitiveItems(text: string): SensitiveHit[] {
   for (const ca of findCredentialAssignments(withoutPem)) {
     if (matchedValues.has(ca.value) || matchedValues.has(ca.full)) continue;
     pushUnique({
-      ruleId: "SECRET_ENV_ASSIGNMENT",
-      label: ca.isKorean ? "Korean credential assignment" : "Credential / env assignment",
+      ruleId: ca.severity === "warn" ? "SECRET_PROSE_CANDIDATE" : "SECRET_ENV_ASSIGNMENT",
+      label: ca.label ?? (ca.isKorean ? "Korean credential assignment" : "Credential / env assignment"),
       match: ca.value,
       kind: "secret",
+      severity: ca.severity,
+    });
+  }
+
+  for (const sl of detectSplitLineSk(normalized)) {
+    pushUnique(sl);
+  }
+
+  S3_PRESIGNED_RE.lastIndex = 0;
+  let spm: RegExpExecArray | null;
+  while ((spm = S3_PRESIGNED_RE.exec(normalized)) !== null) {
+    pushUnique({
+      ruleId: "SECRET_S3_PRESIGNED_URL",
+      label: "AWS S3 presigned URL signature",
+      match: spm[2],
+      kind: "secret",
+      severity: "warn",
+    });
+  }
+
+  LABELED_OTP_RE.lastIndex = 0;
+  let otpm: RegExpExecArray | null;
+  while ((otpm = LABELED_OTP_RE.exec(normalized)) !== null) {
+    pushUnique({
+      ruleId: "SECRET_OTP_CODE",
+      label: "One-time verification / OTP code",
+      match: otpm[2],
+      kind: "secret",
+      severity: "warn",
     });
   }
 
@@ -614,6 +777,34 @@ export function detectSensitiveItems(text: string): SensitiveHit[] {
     const gd = Number(rm[4]);
     if (isValidRrnDate(yy, mm, dd, gd)) {
       pushUnique({ ruleId: "PII_KOREAN_RRN", label: "Korean Resident Registration Number (RRN format)", match: rm[0], kind: "pii" });
+    }
+  }
+
+  LABELED_RRN_UNHYPHENATED_RE.lastIndex = 0;
+  let ur: RegExpExecArray | null;
+  while ((ur = LABELED_RRN_UNHYPHENATED_RE.exec(normalized)) !== null) {
+    const yy = Number(ur[2]);
+    const mm = Number(ur[3]);
+    const dd = Number(ur[4]);
+    const gd = Number(ur[5][0]);
+    if (isValidRrnDate(yy, mm, dd, gd)) {
+      const digits = `${ur[2]}${ur[3]}${ur[4]}${ur[5]}`;
+      pushUnique({ ruleId: "PII_KOREAN_RRN", label: "Korean Resident Registration Number (unhyphenated, labeled)", match: digits, kind: "pii" });
+    }
+  }
+
+  LABELED_PASSPORT_RE.lastIndex = 0;
+  let pp: RegExpExecArray | null;
+  while ((pp = LABELED_PASSPORT_RE.exec(normalized)) !== null) {
+    pushUnique({ ruleId: "PII_PASSPORT_NUMBER", label: "Passport number (labeled)", match: pp[2], kind: "pii" });
+  }
+
+  LABELED_BANK_ACCOUNT_RE.lastIndex = 0;
+  let ba: RegExpExecArray | null;
+  while ((ba = LABELED_BANK_ACCOUNT_RE.exec(normalized)) !== null) {
+    const digitsOnly = ba[2].replace(/\D/g, "");
+    if (digitsOnly.length >= 10 && digitsOnly.length <= 15) {
+      pushUnique({ ruleId: "PII_BANK_ACCOUNT", label: "Korean bank account number (verify before sending)", match: ba[2], kind: "pii", severity: "warn" });
     }
   }
 
@@ -705,6 +896,7 @@ function redactOnePass(input: string): { redacted: string; count: number } {
         const endIdx = offset + full.length;
         const trailing = source.slice(endIdx, endIdx + 32);
         if (isPlaceholderSecretValue(value, sep, trailing, wasQuoted, isKorean)) return full;
+        if (isProseWarnCandidate(keyName, value, sep, wasQuoted, isKorean)) return full;
         count += 1;
         const valQuote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : "";
         return `${keyQuote}${keyName}${keyQuote}${sep}${valQuote}[REDACTED_SECRET_ENV_ASSIGNMENT]${valQuote}`;
@@ -713,6 +905,64 @@ function redactOnePass(input: string): { redacted: string; count: number } {
   };
   replaceAssign(CRED_ASSIGNMENT_RE, false);
   replaceAssign(KO_CRED_ASSIGNMENT_RE, true);
+
+  // 3b. English & Korean prose credentials
+  EN_PROSE_CRED_RE.lastIndex = 0;
+  out = out.replace(
+    EN_PROSE_CRED_RE,
+    (
+      full: string,
+      label: string,
+      sep: string,
+      dqVal: string | undefined,
+      sqVal: string | undefined,
+      bareVal: string | undefined,
+    ) => {
+      const wasQuoted = dqVal !== undefined || sqVal !== undefined;
+      const rawVal = dqVal ?? sqVal ?? bareVal ?? "";
+      const trailingDot = !wasQuoted && rawVal.endsWith(".") ? "." : "";
+      const val = wasQuoted ? rawVal : rawVal.replace(/\.+$/, "");
+      if (!isStrongProseSecret(val, wasQuoted, true)) return full;
+      count += 1;
+      const q = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : "";
+      return `${label}${sep}${q}[REDACTED_SECRET_ENV_ASSIGNMENT]${q}${trailingDot}`;
+    },
+  );
+
+  KO_PROSE_CRED_RE.lastIndex = 0;
+  out = out.replace(
+    KO_PROSE_CRED_RE,
+    (
+      full: string,
+      label: string,
+      sep: string,
+      dqVal: string | undefined,
+      sqVal: string | undefined,
+      bareVal: string | undefined,
+    ) => {
+      const wasQuoted = dqVal !== undefined || sqVal !== undefined;
+      const rawVal = dqVal ?? sqVal ?? bareVal ?? "";
+      const trailingDot = !wasQuoted && rawVal.endsWith(".") ? "." : "";
+      const val = wasQuoted ? rawVal : rawVal.replace(/\.+$/, "");
+      if (!isStrongProseSecret(val, wasQuoted, false)) return full;
+      count += 1;
+      const q = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : "";
+      return `${label}${sep}${q}[REDACTED_SECRET_ENV_ASSIGNMENT]${q}${trailingDot}`;
+    },
+  );
+
+  // 3c. AWS S3 presigned URL signatures & OTP codes
+  S3_PRESIGNED_RE.lastIndex = 0;
+  out = out.replace(S3_PRESIGNED_RE, (_full, prefix: string) => {
+    count += 1;
+    return `${prefix}[REDACTED_SECRET_S3_PRESIGNED_URL]`;
+  });
+
+  LABELED_OTP_RE.lastIndex = 0;
+  out = out.replace(LABELED_OTP_RE, (_full, prefix: string) => {
+    count += 1;
+    return `${prefix}[REDACTED_OTP_CODE]`;
+  });
 
   // 4. Luhn-valid payment card numbers
   CARD_CANDIDATE_PATTERN.lastIndex = 0;
@@ -723,12 +973,34 @@ function redactOnePass(input: string): { redacted: string; count: number } {
     return "[REDACTED_CARD_NUMBER]";
   });
 
-  // 5. Korean Resident Registration Numbers (RRN)
+  // 5. Korean Resident Registration Numbers (RRN, hyphenated and labeled unhyphenated)
   RRN_PATTERN.lastIndex = 0;
   out = out.replace(RRN_PATTERN, (match, yy, mm, dd, gd) => {
     if (!isValidRrnDate(Number(yy), Number(mm), Number(dd), Number(gd))) return match;
     count += 1;
     return "[REDACTED_KOREAN_RRN]";
+  });
+
+  LABELED_RRN_UNHYPHENATED_RE.lastIndex = 0;
+  out = out.replace(LABELED_RRN_UNHYPHENATED_RE, (match, prefix: string, yy: string, mm: string, dd: string, tail: string) => {
+    if (!isValidRrnDate(Number(yy), Number(mm), Number(dd), Number(tail[0]))) return match;
+    count += 1;
+    return `${prefix}[REDACTED_KOREAN_RRN]`;
+  });
+
+  // 5b. Labeled passport numbers & bank accounts
+  LABELED_PASSPORT_RE.lastIndex = 0;
+  out = out.replace(LABELED_PASSPORT_RE, (_full, prefix: string) => {
+    count += 1;
+    return `${prefix}[REDACTED_PASSPORT]`;
+  });
+
+  LABELED_BANK_ACCOUNT_RE.lastIndex = 0;
+  out = out.replace(LABELED_BANK_ACCOUNT_RE, (match, prefix: string, acct: string) => {
+    const digitsOnly = acct.replace(/\D/g, "");
+    if (digitsOnly.length < 10 || digitsOnly.length > 15) return match;
+    count += 1;
+    return `${prefix}[REDACTED_BANK_ACCOUNT]`;
   });
 
   // 6. Korean mobile phone numbers

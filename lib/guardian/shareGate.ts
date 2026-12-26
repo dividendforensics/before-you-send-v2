@@ -13,7 +13,7 @@ import { parseStrictIsoTimestamp } from "./time.ts";
 import { SCOPE_BOUNDARY_NOTICE, type Finding, type GateDecision, type GuardianReport, type ShareGateInput } from "./types.ts";
 
 const SENSITIVE_NAME_PATTERN =
-  /(readme|blueprint|checklist|strategy|master_handoff|_archive|self_test_private|muse-submission-pack|\.env|secret|credential|keystore|roadmap|budget|customer|salary|payroll)/i;
+  /(readme|blueprint|checklist|strategy|master_handoff|_archive|self_test_private|muse-submission-pack|\.env|secret|credential|keystore|roadmap|budget|customer|salary|payroll|password|contract|invoice|payslip|tax|비밀번호|급여|연봉|계약|견적|고객|주민|통장)/i;
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const SAFE_CLI_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -149,6 +149,20 @@ function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>,
         evidence: `(${safeItemId}): type=${pType}, role=${role}`,
         explanation: "A Drive permission list exposes this item publicly, but the filename/mimeType was omitted so sensitivity could not be verified.",
         suggestedFix: "Confirm the resource is intentionally public or remove the public permission.",
+        autoFixable: false,
+        fieldPath: `items[${idx}].permissions[${pIdx}]`,
+      });
+    } else if (isAnyone && !isAllowlisted) {
+      const cmd = `gdrive mutate remove-permission ${safeItemId} ${safePermId}`;
+      findings.push({
+        id: `sh-pub-link-${idx}-${pIdx}`,
+        workflow: "share",
+        ruleId: "SHARE_PUBLIC_LINK_UNALLOWLISTED",
+        severity: "warn",
+        title: `Public link access enabled on ${safeDisplayName}`,
+        evidence: `${safeDisplayName} (${safeItemId}): type=${pType}, role=${role}`,
+        explanation: "Anyone with the link can view this file. Confirm it is meant to be public, or add it to Allowlisted Public Filenames.",
+        suggestedFix: `Confirm public access is intentional, add ${safeDisplayName} to Allowlisted Public Filenames, or revoke public access: ${cmd}`,
         autoFixable: false,
         fieldPath: `items[${idx}].permissions[${pIdx}]`,
       });
@@ -642,7 +656,7 @@ export function evaluateShareGate(rawInput: ShareGateInput, nowIso?: string): Gu
       id: `sh-sec-${secretSeq}`,
       workflow: "share",
       ruleId: hit.kind === "strategy" ? "SHARE_CONFIDENTIAL_MARKER" : "SHARE_SECRET_OR_ENV",
-      severity: "block",
+      severity: hit.severity ?? "block",
       title: hit.label,
       evidence: hit.kind === "secret" || hit.kind === "pii" ? maskSensitiveEvidence(hit) : hit.match,
       explanation:
