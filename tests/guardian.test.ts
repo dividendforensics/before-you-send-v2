@@ -1686,3 +1686,120 @@ test("audit R4-P1/P2: prose passwords, PW/pwd/pass, labeled unhyphenated RRN, pa
     assert.equal(rep.gateDecision, "CLEAR", `R4 false positive on benign: ${label} (got ${rep.gateDecision}: ${rep.findings.map((f) => f.ruleId + ":" + f.title).join(",")})`);
   }
 });
+
+// --- Round-5 Final PoC Regression Tests (added BEFORE patching) ---
+
+test("audit R5-1: ShareGate English word boundaries (taxi.png vs tax_2026.pdf) and id-only anyoneWithLink permission", () => {
+  const mkDrive = (name: string, perm: Record<string, unknown>, allowPublicFilenames = "") =>
+    evaluateShareGate(
+      {
+        rawPayload: JSON.stringify({
+          items: [
+            {
+              id: "file-r5",
+              name,
+              mimeType: "application/octet-stream",
+              permissions: [perm],
+            },
+          ],
+        }),
+        creditExpiryIso: "",
+        judgingEndIso: "",
+        allowPublicFilenames,
+      },
+      "2026-12-27T00:00:00Z",
+    );
+
+  // taxi.png must NOT trigger tax sensitive filename rule
+  const taxiPublic = mkDrive("taxi.png", { id: "p1", type: "anyone", role: "reader" });
+  assert.equal(taxiPublic.gateDecision, "REVIEW", "public taxi.png must be REVIEW, not HOLD");
+  assert.ok(taxiPublic.findings.some((f) => f.ruleId === "SHARE_PUBLIC_LINK_UNALLOWLISTED"));
+  assert.equal(taxiPublic.findings.some((f) => f.ruleId === "SHARE_PUBLIC_SENSITIVE_OR_FOLDER"), false);
+
+  const taxiAllowed = mkDrive("taxi.png", { id: "p1", type: "anyone", role: "reader" }, "taxi.png");
+  assert.equal(taxiAllowed.gateDecision, "CLEAR", "allowlisted taxi.png must be CLEAR");
+
+  const taxiOwner = mkDrive("taxi.png", { id: "u1", type: "user", role: "owner" });
+  assert.equal(taxiOwner.gateDecision, "CLEAR", "owner-only taxi.png must be CLEAR");
+
+  // True tax / password / sensitive names must stay HOLD
+  for (const name of ["tax_2026.pdf", "taxes_2026.pdf", "passwords.txt", "contract.pdf", "README.md"]) {
+    const rep = mkDrive(name, { id: "p1", type: "anyone", role: "reader" });
+    assert.equal(rep.gateDecision, "HOLD", `public sensitive file ${name} must stay HOLD`);
+    assert.ok(rep.findings.some((f) => f.ruleId === "SHARE_PUBLIC_SENSITIVE_OR_FOLDER"));
+  }
+
+  // id-only anyoneWithLink (type omitted) must be treated as public link
+  const idOnlyNotes = mkDrive("notes.pdf", { id: "anyoneWithLink" });
+  assert.equal(idOnlyNotes.gateDecision, "REVIEW", "id-only anyoneWithLink notes.pdf must be REVIEW");
+  assert.ok(idOnlyNotes.findings.some((f) => f.ruleId === "SHARE_PUBLIC_LINK_UNALLOWLISTED"));
+
+  const idOnlyContract = mkDrive("contract.pdf", { id: "anyoneWithLink" });
+  assert.equal(idOnlyContract.gateDecision, "HOLD", "id-only anyoneWithLink contract.pdf must be HOLD");
+});
+
+test("audit R5-2: final prose password/Korean/OTP fixes + hyphenated-prose & Title-Case PW/Pass false-positive fixes", () => {
+  const mkEmail = (body: string) =>
+    evaluateEmailGate(
+      {
+        senderEmail: "dev@northwind.example",
+        expectedOrgDomain: "northwind.example",
+        recipients: "team@northwind.example",
+        subject: "Notes",
+        body,
+        attachments: "",
+        sourceFacts: "",
+        spendApproved: false,
+      },
+      "2026-12-27T00:00:00Z",
+    );
+
+  // Must HOLD + mask + redact idempotently
+  const holdCases: Array<[string, string, string]> = [
+    ["My password is: letmein99", "My password is: letmein99", "letmein99"],
+    ["Korean amho colon", "암호: qwer1234", "qwer1234"],
+    ["Login admin password", "Login: admin password Blue#Tiger77", "Blue#Tiger77"],
+    ["WiFi Korean amho prose", "와이파이 암호는 greentea88 입니다.", "greentea88"],
+    ["my pwd is hyphenated with digits", "my pwd is Rainy-Day-19", "Rainy-Day-19"],
+    ["Korean password Hangul+digits", "비밀번호는 봄날2027! 이에요.", "봄날2027!"],
+  ];
+
+  for (const [label, body, secretVal] of holdCases) {
+    const rep = mkEmail(body);
+    assert.equal(rep.gateDecision, "HOLD", `R5 HOLD miss: ${label} (got ${rep.gateDecision})`);
+    assert.equal(JSON.stringify(rep.findings).includes(secretVal), false, `R5 raw secret leaked in findings: ${label}`);
+    assert.equal(rep.redactedOrFixedPayload.includes(secretVal), false, `R5 raw secret leaked in redactedOrFixedPayload: ${label}`);
+    const red1 = redactSensitiveText(body).redacted;
+    const red2 = redactSensitiveText(red1).redacted;
+    assert.equal(red2, red1, `R5 redaction not idempotent: ${label}`);
+  }
+
+  // Must REVIEW (not CLEAR, not HOLD, raw value masked)
+  const otpSpace = mkEmail("인증번호 482913 알려 드려요");
+  assert.equal(otpSpace.gateDecision, "REVIEW", `R5 OTP space-only must be REVIEW (got ${otpSpace.gateDecision})`);
+  assert.equal(JSON.stringify(otpSpace.findings).includes("482913"), false, "R5 OTP leaked in findings");
+
+  // Title-Case PW / Pass must NOT HOLD
+  for (const [label, body] of [
+    ["Title-Case PW Project Week", "PW: Project Week 일정 공유합니다."],
+    ["Title-Case Pass Weekend", "Pass: Weekend ticket for two"],
+  ] as Array<[string, string]>) {
+    const rep = mkEmail(body);
+    assert.notEqual(rep.gateDecision, "HOLD", `R5 false HOLD on ${label} (got ${rep.gateDecision}: ${rep.findings.map((f) => f.ruleId + ":" + f.title).join(",")})`);
+  }
+
+  // Must stay CLEAR
+  const clearCases: Array<[string, string]> = [
+    ["hyphenated case-sensitive", "The password is case-sensitive."],
+    ["hyphenated encrypted-at-rest", "The password is encrypted-at-rest by our provider."],
+    ["hyphenated auto-generated", "The password is auto-generated."],
+    ["Korean encryption amhohwa", "암호화 방식은 AES256입니다"],
+    ["Password length 12", "Password length: 12"],
+    ["Password reset link 24h", "The password reset link expires in 24h."],
+  ];
+
+  for (const [label, body] of clearCases) {
+    const rep = mkEmail(body);
+    assert.equal(rep.gateDecision, "CLEAR", `R5 false positive on ${label} (got ${rep.gateDecision}: ${rep.findings.map((f) => f.ruleId + ":" + f.title).join(",")})`);
+  }
+});

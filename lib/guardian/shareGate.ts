@@ -13,7 +13,7 @@ import { parseStrictIsoTimestamp } from "./time.ts";
 import { SCOPE_BOUNDARY_NOTICE, type Finding, type GateDecision, type GuardianReport, type ShareGateInput } from "./types.ts";
 
 const SENSITIVE_NAME_PATTERN =
-  /(readme|blueprint|checklist|strategy|master_handoff|_archive|self_test_private|muse-submission-pack|\.env|secret|credential|keystore|roadmap|budget|customer|salary|payroll|password|contract|invoice|payslip|tax|비밀번호|급여|연봉|계약|견적|고객|주민|통장)/i;
+  /(?:(?<![A-Za-z])(?:readme|blueprints?|checklists?|strateg(?:y|ies)|master_handoff|_archive|self_test_private|muse-submission-pack|secrets?|credentials?|keystores?|roadmaps?|budgets?|customers?|salar(?:y|ies)|payrolls?|passwords?|contracts?|invoices?|payslips?|tax(?:es)?)(?![A-Za-z])|\.env(?![A-Za-z])|비밀번호|급여|연봉|계약|견적|고객|주민|통장)/i;
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const SAFE_CLI_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -102,9 +102,14 @@ function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>,
 
   item.permissions.forEach((perm, pIdx) => {
     const pType = stripZeroWidth(String(perm.type ?? "")).trim().toLowerCase();
+    const pId = stripZeroWidth(String(perm.id ?? "")).trim().toLowerCase();
     const role = stripZeroWidth(String(perm.role ?? "reader")).trim().toLowerCase();
     const safePermId = safeCliToken(perm.id, "anyoneWithLink");
-    const isAnyone = pType === "anyone" || pType === "anyonewithlink";
+    const isAnyone =
+      pType === "anyone" ||
+      pType === "anyonewithlink" ||
+      (!pType && (pId === "anyonewithlink" || pId === "anyone"));
+    const effectiveType = pType || (isAnyone ? "anyoneWithLink(by-id)" : "");
     const isDomain = pType === "domain";
 
     if (!isAnyone && !isDomain) return;
@@ -117,7 +122,7 @@ function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>,
         ruleId: "SHARE_PUBLIC_WRITER",
         severity: "block",
         title: `Public ${role} access enabled on ${safeDisplayName}`,
-        evidence: `${safeDisplayName} (${safeItemId}): type=${pType}, role=${role}`,
+        evidence: `${safeDisplayName} (${safeItemId}): type=${effectiveType}, role=${role}`,
         explanation: "Anyone with the link has elevated write/modify/owner permissions on this resource.",
         suggestedFix: `Revoke public access directly in Google Drive or review: ${cmd}`,
         autoFixable: false,
@@ -131,7 +136,7 @@ function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>,
         ruleId: "SHARE_PUBLIC_SENSITIVE_OR_FOLDER",
         severity: "block",
         title: `Public link exposed on ${isFolder ? "folder" : "sensitive file"}: ${safeDisplayName}`,
-        evidence: `${safeDisplayName} (${safeItemId}): type=${pType}, role=${role}${isFolder ? ", folder" : ""}`,
+        evidence: `${safeDisplayName} (${safeItemId}): type=${effectiveType}, role=${role}${isFolder ? ", folder" : ""}`,
         explanation: isFolder
           ? "Public access on a folder exposes every inherited file inside it, including unpublished drafts and strategies."
           : "This filename matches an internal, private, or unreleased asset pattern that should stay owner-only.",
@@ -146,7 +151,7 @@ function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>,
         ruleId: "SHARE_PUBLIC_UNNAMED_RESOURCE",
         severity: "warn",
         title: `Public ${role} permission on unnamed Drive resource`,
-        evidence: `(${safeItemId}): type=${pType}, role=${role}`,
+        evidence: `(${safeItemId}): type=${effectiveType}, role=${role}`,
         explanation: "A Drive permission list exposes this item publicly, but the filename/mimeType was omitted so sensitivity could not be verified.",
         suggestedFix: "Confirm the resource is intentionally public or remove the public permission.",
         autoFixable: false,
@@ -160,7 +165,7 @@ function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>,
         ruleId: "SHARE_PUBLIC_LINK_UNALLOWLISTED",
         severity: "warn",
         title: `Public link access enabled on ${safeDisplayName}`,
-        evidence: `${safeDisplayName} (${safeItemId}): type=${pType}, role=${role}`,
+        evidence: `${safeDisplayName} (${safeItemId}): type=${effectiveType}, role=${role}`,
         explanation: "Anyone with the link can view this file. Confirm it is meant to be public, or add it to Allowlisted Public Filenames.",
         suggestedFix: `Confirm public access is intentional, add ${safeDisplayName} to Allowlisted Public Filenames, or revoke public access: ${cmd}`,
         autoFixable: false,

@@ -194,17 +194,17 @@ const API_KEY_PATTERNS: Array<{
 const CRED_ASSIGNMENT_RE =
   /(?<![A-Za-z0-9_])(["']?)((?:[A-Za-z][A-Za-z0-9_-]{0,63}[_-]?){0,1}(?:api[_-]?key|apikey|secret[_-]?access[_-]?key|secret[_-]?key|secretkey|access[_-]?token|accesstoken|auth[_-]?token|authtoken|refresh[_-]?token|refreshtoken|bearer[_-]?token|session[_-]?token|sessiontoken|private[_-]?key|privatekey|client[_-]?secret|clientsecret|signing[_-]?secret|app[_-]?secret|webhook[_-]?secret|database[_-]?url|connection[_-]?string|db[_-]?pass(?:word)?|passwd|password|secret|token)|(?:[A-Za-z][A-Za-z0-9]{0,20}[_-])?(?:pwd|pw|pass))\1([ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,4096})"|'([^'\r\n]{6,4096})'|([^\s"'`,;]{6,4096}))/gi;
 
-// Korean credential assignment detector (supports compound prefixes like `관리자비밀번호: qwer1234!`)
+// Korean credential assignment detector (supports compound prefixes like `관리자비밀번호: qwer1234!` and `암호: qwer1234`, sparing `암호화`)
 const KO_CRED_ASSIGNMENT_RE =
-  /(?<![가-힣A-Za-z0-9_])(["']?)((?:[가-힣]{0,8})?(?:비밀번호|비번|패스워드|비밀키|인증키|시크릿키?|액세스\s*키|토큰))\1([ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,4096})"|'([^'\r\n]{6,4096})'|([^\s"'`,;]{6,4096}))/g;
+  /(?<![가-힣A-Za-z0-9_])(["']?)((?:[가-힣]{0,8})?(?:비밀번호|비번|패스워드|암호(?!화)|비밀키|인증키|시크릿키?|액세스\s*키|토큰))\1([ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,4096})"|'([^'\r\n]{6,4096})'|([^\s"'`,;]{6,4096}))/g;
 
-// English prose password detector (e.g., `The password is hunter2hunter2`, `The admin password is Blue#Tiger77, please log in`)
+// English prose password detector (e.g., `The password is hunter2hunter2`, `My password is: letmein99`, `my pwd is Rainy-Day-19`, `Login: admin password Blue#Tiger77`)
 const EN_PROSE_CRED_RE =
-  /(?<![A-Za-z0-9_])((?:(?:admin|root|db|server|wifi|login|account|user|ssh|vpn|temp|temporary|new|current|default|initial)\s+){0,2}(?:password|passcode|passwd|passphrase|secret\s+key|api\s+key|access\s+token))(\s+(?:is|was)\s+)(?:"([^"\r\n]{6,256})"|'([^'\r\n]{6,256})'|([^\s"'`,;!?()[\]{}]{6,256}))/gi;
+  /(?<![A-Za-z0-9_])((?:(?:admin|root|db|server|wifi|login|account|user|ssh|vpn|temp|temporary|new|current|default|initial)\s+){0,2}(?:password|passcode|passwd|passphrase|pwd|pw|secret\s+key|api\s+key|access\s+token))(\s+(?:is|was)\s*:?[ \t]+|[ \t]+)(?:"([^"\r\n]{6,256})"|'([^'\r\n]{6,256})'|([^\s"'`,;:!?()[\]{}]{6,256}))/gi;
 
-// Korean prose & space-separated credential detector (e.g., `서버 접속 비밀번호는 qwer1234! 입니다.`, `비밀번호는 qwer1234!입니다`, `비번 qwer1234`)
+// Korean prose & space-separated credential detector (e.g., `서버 접속 비밀번호는 qwer1234! 입니다.`, `와이파이 암호는 greentea88 입니다.`, `비밀번호는 봄날2027! 이에요.`, `비번 qwer1234`)
 const KO_PROSE_CRED_RE =
-  /(?<![가-힣A-Za-z0-9_])((?:[가-힣]{0,8})?(?:비밀번호|비번|패스워드|비밀키|인증키|시크릿키?|액세스\s*키|토큰))((?:은|는|이|가)[ \t]+|[ \t]+)(?:"([^"\r\n]{6,256})"|'([^'\r\n]{6,256})'|([A-Za-z0-9!@#$%^&*_+=~?.-]{6,256}))/g;
+  /(?<![가-힣A-Za-z0-9_])((?:[가-힣]{0,8})?(?:비밀번호|비번|패스워드|암호(?!화)|비밀키|인증키|시크릿키?|액세스\s*키|토큰))((?:은|는|이|가)[ \t]+|[ \t]+)(?:"([^"\r\n]{6,256})"|'([^'\r\n]{6,256})'|([A-Za-z0-9!@#$%^&*_+=~?.-]{6,256})|([가-힣]{1,12}\d[A-Za-z0-9!@#$%^&*_+=~?-]*))/g;
 
 // Labeled unhyphenated Korean RRN (only fires when explicit label is present to avoid order-number false positives).
 const LABELED_RRN_UNHYPHENATED_RE =
@@ -222,9 +222,9 @@ const LABELED_BANK_ACCOUNT_RE =
 const S3_PRESIGNED_RE =
   /([?&]X-Amz-Signature=)([0-9a-fA-F]{16,128})(?![0-9a-fA-F])/gi;
 
-// Verification / OTP code -> REVIEW (warn).
+// Verification / OTP code -> REVIEW (warn). Allows space-only separator (e.g. `인증번호 482913 알려 드려요`).
 const LABELED_OTP_RE =
-  /((?:(?:verification|security|confirmation|login|auth(?:entication)?|one[- ]time|2fa|mfa)\s+code|otp|인증번호|인증\s*코드|보안\s*코드)(?:[ \t]+(?:is|was)[ \t]+|(?:은|는)[ \t]+|[ \t]*[:=][ \t]*))(\d{6,8})(?!\d)/gi;
+  /((?:(?:verification|security|confirmation|login|auth(?:entication)?|one[- ]time|2fa|mfa)\s+code|otp|인증번호|인증\s*코드|보안\s*코드)(?:[ \t]+(?:is|was)[ \t]+|(?:은|는)[ \t]+|[ \t]*[:=][ \t]*|[ \t]+))(\d{6,8})(?!\d)/gi;
 
 const GENERIC_PROSE_WARN_KEY_RE = /^(?:secret|token|password|passwd|pass|pwd|pw)$/i;
 
@@ -473,7 +473,11 @@ function runPemPatterns(text: string): boolean {
 
 function isProseWarnCandidate(keyName: string, value: string, sep: string, wasQuoted: boolean, isKorean: boolean): boolean {
   if (isKorean || wasQuoted || !sep.includes(":")) return false;
-  return GENERIC_PROSE_WARN_KEY_RE.test(keyName.trim()) && /^[a-z]+$/.test(value.trim());
+  const k = keyName.trim();
+  const v = value.trim();
+  if (GENERIC_PROSE_WARN_KEY_RE.test(k) && /^[a-z]+$/.test(v)) return true;
+  if (/^(?:pw|pass)$/i.test(k) && /^[A-Z][a-z]+$/.test(v)) return true;
+  return false;
 }
 
 function isStrongProseSecret(val: string, wasQuoted: boolean, requireAsciiLetter: boolean): boolean {
@@ -481,6 +485,10 @@ function isStrongProseSecret(val: string, wasQuoted: boolean, requireAsciiLetter
   if (trimmed.length < 6) return false;
   if (isPlaceholderSecretValue(trimmed, ":", "", wasQuoted, !requireAsciiLetter)) return false;
   if (wasQuoted) return true;
+  // Hyphenated English prose words with zero digits (e.g. case-sensitive, auto-generated, encrypted-at-rest) are not passwords.
+  if (/^[A-Za-z]+(?:-[A-Za-z]+)+$/.test(trimmed)) return false;
+  // Korean password tokens containing Hangul + digits (e.g., 봄날2027!) when captured by KO_PROSE_CRED_RE.
+  if (!requireAsciiLetter && /[가-힣]/.test(trimmed) && /\d/.test(trimmed)) return true;
   if (!/[A-Za-z]/.test(trimmed)) return false;
   return /[\d!@#$%^&*_+=~?-]/.test(trimmed);
 }
@@ -530,13 +538,13 @@ function findCredentialAssignments(text: string): Array<{ full: string; value: s
     out.push({ full: em[0], value: val, isKorean: false, severity: "block", label: "Password or secret in prose" });
   }
 
-  // Korean prose & space-separated credentials (`비밀번호는 qwer1234!입니다`, `비번 qwer1234`)
+  // Korean prose & space-separated credentials (`비밀번호는 qwer1234!입니다`, `비번 qwer1234`, `비밀번호는 봄날2027! 이에요.`)
   KO_PROSE_CRED_RE.lastIndex = 0;
   let km: RegExpExecArray | null;
   while ((km = KO_PROSE_CRED_RE.exec(text)) !== null) {
     const dq = km[3];
     const sq = km[4];
-    const bare = km[5];
+    const bare = km[5] ?? km[6];
     const wasQuoted = dq !== undefined || sq !== undefined;
     const rawVal = dq ?? sq ?? bare ?? "";
     const val = wasQuoted ? rawVal : rawVal.replace(/\.+$/, "");
@@ -938,10 +946,11 @@ function redactOnePass(input: string): { redacted: string; count: number } {
       sep: string,
       dqVal: string | undefined,
       sqVal: string | undefined,
-      bareVal: string | undefined,
+      bareAscii: string | undefined,
+      bareKo: string | undefined,
     ) => {
       const wasQuoted = dqVal !== undefined || sqVal !== undefined;
-      const rawVal = dqVal ?? sqVal ?? bareVal ?? "";
+      const rawVal = dqVal ?? sqVal ?? bareAscii ?? bareKo ?? "";
       const trailingDot = !wasQuoted && rawVal.endsWith(".") ? "." : "";
       const val = wasQuoted ? rawVal : rawVal.replace(/\.+$/, "");
       if (!isStrongProseSecret(val, wasQuoted, false)) return full;
