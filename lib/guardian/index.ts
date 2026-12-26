@@ -2,7 +2,9 @@
 
 export * from "./types.ts";
 export { sha256Hex, canonicalStringify } from "./sha256.ts";
-export { detectSensitiveItems, redactSensitiveText, stripOuidParams, extractEmailDomain, parseEmails, passesLuhn } from "./secrets.ts";
+export { detectSensitiveItems, redactSensitiveText, stripOuidParams, stripZeroWidth, extractEmailDomain, parseEmails, passesLuhn } from "./secrets.ts";
+export { computeLineDiff } from "./diff.ts";
+export { renderGuardianReceiptPng } from "./receiptCard.ts";
 export { evaluateEmailGate } from "./emailGate.ts";
 export { evaluateShareGate } from "./shareGate.ts";
 export { evaluateSubmissionGate } from "./submissionGate.ts";

@@ -104,12 +104,19 @@ try {
   check(!dGeom.overflow, "Desktop horizontal overflow detected");
   check(dGeom.tabOverlap === 0, `Desktop tab overlap count=${dGeom.tabOverlap}`);
 
-  // 1) Email tab preset -> HOLD -> Auto-Fix -> approve -> mutate 1 field -> revoked -> reload persistence
+  // 1) Email tab preset -> HOLD -> diff-view -> Auto-Fix -> approve -> server gate -> mutate 1 field -> revoked -> reload persistence
   await dPage.locator('[data-testid="load-preset-email"]').click();
   await dPage.locator('[data-testid="gate-status-email"]').waitFor({ state: "visible" });
   const emStatus1 = await dPage.locator('[data-testid="gate-status-email"]').innerText();
   check(emStatus1.includes("HOLD"), "Email preset did not trigger HOLD");
   check(await dPage.locator('[data-testid="finding-EMAIL_SOURCE_FACT_CONTRADICTION"]').isVisible(), "Email fact contradiction finding missing");
+  check(await dPage.locator('[data-testid="diff-view"]').isVisible(), "Visual Before/After diff view missing");
+
+  const shotDir = "D:\\Hackathons\\19_AWS_Amplify_Your_Ideas_2027-01\\bys_v2_submission_pack\\screenshots";
+  await dPage.evaluate(async () => { await document.fonts?.ready; });
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(shotDir, { recursive: true });
+  await dPage.screenshot({ path: `${shotDir}\\01-email-gate-hold-and-diff.png`, fullPage: true });
 
   await dPage.locator('[data-testid="autofix-email"]').click();
   await dPage.waitForTimeout(250);
@@ -120,6 +127,7 @@ try {
   await dPage.locator('[data-testid="ack-scope-boundary"]').check();
   await dPage.locator('[data-testid="approve-email"]').click();
   await dPage.locator('[data-testid="receipt-email"]').waitFor({ state: "visible" });
+  check(await dPage.locator('[data-testid="receipt-png-preview"]').isVisible(), "PNG receipt card preview missing");
 
   // Server execution gate proof inside real UI (valid dry-run HTTP 200, tampered HTTP 409)
   await dPage.locator('[data-testid="exec-ok-email"]').click();
@@ -133,6 +141,8 @@ try {
   expectStatus = null;
   const execTamperText = await dPage.locator('[data-testid="exec-result-email"]').innerText();
   check(execTamperText.includes("HTTP 409") && execTamperText.includes("executed=false") && execTamperText.includes("ERR_INPUT_MUTATED"), `Expected HTTP 409 ERR_INPUT_MUTATED, got: ${execTamperText}`);
+  await dPage.locator('[data-testid="receipt-email"]').scrollIntoViewIfNeeded();
+  await dPage.screenshot({ path: `${shotDir}\\02-server-gate-tamper-409-and-receipt-card.png`, fullPage: false });
 
   // Direct HTTP attack check against /api/guardian/execute (attachment tamper + forged report + forged receiptSha256)
   expectStatus = 403;
@@ -179,11 +189,13 @@ try {
   await dPage.locator('[data-testid="approval-revoked"]').waitFor({ state: "visible" });
   check((await dPage.locator('[data-testid="receipt-email"]').count()) === 0, "Email receipt stayed visible after input mutation!");
 
-  // 2) Share tab preset -> HOLD -> verify Drive finding visible
+  // 2) Share tab preset -> HOLD -> verify Drive + AWS S3 findings visible
   await dPage.locator('[data-testid="tab-share"]').click();
   await dPage.locator('[data-testid="load-preset-share"]').click();
   await dPage.locator('[data-testid="gate-status-share"]').waitFor({ state: "visible" });
   check((await dPage.locator('[data-testid="finding-SHARE_PUBLIC_SENSITIVE_OR_FOLDER"]').count()) >= 2, "Share public folder/sensitive findings missing");
+  check((await dPage.locator('[data-testid="finding-SHARE_S3_PUBLIC_POLICY"]').count()) >= 1, "Share AWS S3 public policy finding missing");
+  await dPage.screenshot({ path: `${shotDir}\\03-share-drive-s3-billing-gate.png`, fullPage: true });
 
   // 3) Submission tab preset -> HOLD (duplicate unique ID) -> approve -> reload persistence test
   await dPage.locator('[data-testid="tab-submission"]').click();
@@ -207,6 +219,7 @@ try {
   const v1Claims = await dPage.locator(".claim").count();
   console.log(`V1_FACTCHECK_CLAIMS=${v1Claims}`);
   check(v1Claims >= 4, `Expected >=4 v1 claims, got ${v1Claims}`);
+  await dPage.screenshot({ path: `${shotDir}\\04-submission-unique-id-and-v1-factcheck.png`, fullPage: true });
 
   // 5) Full reload persistence check (HARNESS_CORE_v3.2.md §4)
   await dPage.reload({ waitUntil: "networkidle" });

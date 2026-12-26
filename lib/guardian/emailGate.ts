@@ -1,7 +1,7 @@
 // Deterministic Pre-Send Email Gate ($0 offline engine).
 // Reuses v1's splitOffline + verifyOffline for Quote-Locked numerical/factual checks against sourceFacts.
 
-import { splitOffline, verifyOffline } from "../claims.ts";
+import { splitOffline, splitSentences, verifyOffline } from "../claims.ts";
 import { canonicalStringify, sha256Hex } from "./sha256.ts";
 import {
   detectSensitiveItems,
@@ -191,9 +191,14 @@ export function evaluateEmailGate(input: EmailGateInput, nowIso?: string): Guard
 
   if (input.sourceFacts.trim()) {
     const claims = splitOffline(input.body);
+    const seenTexts = new Set(claims.map((c) => c.text));
+    const candidates = [
+      ...claims.map((c) => c.text),
+      ...splitSentences(input.body).filter((s) => !seenTexts.has(s)),
+    ];
     let factIdx = 0;
-    for (const c of claims) {
-      const res = verifyOffline(c.text, input.sourceFacts);
+    for (const candidateText of candidates) {
+      const res = verifyOffline(candidateText, input.sourceFacts);
       if (res.verdict === "contradicted") {
         factIdx += 1;
         findings.push({
@@ -202,14 +207,14 @@ export function evaluateEmailGate(input: EmailGateInput, nowIso?: string): Guard
           ruleId: "EMAIL_SOURCE_FACT_CONTRADICTION",
           severity: "block",
           title: "Email claim contradicts the provided source",
-          evidence: res.quote || c.text,
-          explanation: `Draft states "${c.text}" — ${res.explanation}`,
+          evidence: res.quote || candidateText,
+          explanation: `Draft states "${candidateText}" — ${res.explanation}`,
           suggestedFix: res.fix ? `Suggested fix (figures checked): ${res.fix}` : "Align the figure or wording with the source quote above.",
           autoFixable: Boolean(res.fix),
           fieldPath: "body",
         });
-        if (res.fix && fixedBody.includes(c.text)) {
-          fixedBody = fixedBody.replace(c.text, res.fix);
+        if (res.fix && fixedBody.includes(candidateText)) {
+          fixedBody = fixedBody.replace(candidateText, res.fix);
         }
       }
     }

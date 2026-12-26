@@ -75,9 +75,10 @@ export interface EmailGateInput {
 }
 
 export interface ShareGateInput {
-  rawPayload: string; // Drive permissions/audit JSON, URL list, or config snippet
+  rawPayload: string; // Drive permissions/audit JSON, AWS policy JSON, URL list, or config snippet
   creditExpiryIso: string; // optional free credit expiry timestamp (ISO / KST)
   judgingEndIso: string; // optional judging/production end timestamp (ISO / KST)
+  allowPublicFilenames?: string; // optional comma/newline separated intentionally public filenames
 }
 
 export type PreKickoffCodeRule = "forbidden" | "unknown" | "allowed";

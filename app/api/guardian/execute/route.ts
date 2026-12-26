@@ -17,6 +17,7 @@ const ShareSchema = z.object({
   rawPayload: z.string().max(40000),
   creditExpiryIso: z.string().max(64),
   judgingEndIso: z.string().max(64),
+  allowPublicFilenames: z.string().max(2000).optional().default(""),
 });
 
 const SubmissionSchema = z.object({

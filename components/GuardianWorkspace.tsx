@@ -8,10 +8,12 @@ import {
   SHARE_PRESET,
   SUBMISSION_PRESET,
   canonicalStringify,
+  computeLineDiff,
   createApproval,
   emptyPersistedGuardianState,
   parseSavedGuardianState,
   redactSensitiveText,
+  renderGuardianReceiptPng,
   sha256Hex,
   stripOuidParams,
   verifyApproval,
@@ -45,6 +47,7 @@ const EMPTY_SHARE: ShareGateInput = {
   rawPayload: "",
   creditExpiryIso: "",
   judgingEndIso: "",
+  allowPublicFilenames: "",
 };
 
 const EMPTY_SUBMISSION: SubmissionGateInput = {
@@ -274,6 +277,24 @@ export default function GuardianWorkspace() {
     const res = verifyApproval(activeReport, activeApproval);
     return res.ok ? res : null;
   }, [activeReport, activeApproval, inputMutatedSinceCheck]);
+
+  const receiptPngUrl = useMemo(() => {
+    if (!verifiedReceipt || !activeReport || !activeApproval) return "";
+    return renderGuardianReceiptPng(activeReport, activeApproval);
+  }, [verifiedReceipt, activeReport, activeApproval]);
+
+  const diffLines = useMemo(() => {
+    if (!activeReport || !activeWf) return [];
+    const before =
+      activeWf === "email"
+        ? email.body
+        : activeWf === "share"
+          ? share.rawPayload
+          : `Title: ${submission.youtubeTitle}\n\nDescription:\n${submission.youtubeDescription}`;
+    return computeLineDiff(before, activeReport.redactedOrFixedPayload);
+  }, [activeReport, activeWf, email.body, share.rawPayload, submission.youtubeTitle, submission.youtubeDescription]);
+
+  const hasDiffChanges = diffLines.some((l) => l.kind !== "same");
 
   function handleApprove(wf: GuardianWorkflow) {
     const rep = reports[wf];
@@ -548,6 +569,13 @@ export default function GuardianWorkspace() {
                     />
                   </div>
                 </div>
+                <label htmlFor="sh-allow">Allowlisted intentionally public filenames (optional, comma-separated)</label>
+                <input
+                  id="sh-allow"
+                  value={share.allowPublicFilenames ?? ""}
+                  placeholder="HARNESS_CORE_v3.2.md, LICENSE"
+                  onChange={(e) => updateShare({ allowPublicFilenames: e.target.value })}
+                />
               </div>
             )}
 
@@ -824,11 +852,22 @@ export default function GuardianWorkspace() {
                 </div>
               )}
 
-              <details className="payload-preview">
+              <details className="payload-preview" open={activeReport.findings.some((f) => f.autoFixable)}>
                 <summary className="small">
-                  <strong>Preview redacted / sanitized payload</strong>
+                  <strong>Preview redacted / sanitized payload{hasDiffChanges ? " (Before / After diff)" : ""}</strong>
                 </summary>
-                <pre className="receipt-text light">{activeReport.redactedOrFixedPayload}</pre>
+                {hasDiffChanges ? (
+                  <pre className="diff-view" data-testid="diff-view">
+                    {diffLines.slice(0, 60).map((line, i) => (
+                      <div key={i} className={`diff-line dl-${line.kind}`}>
+                        <span className="diff-mark">{line.kind === "removed" ? "-" : line.kind === "added" ? "+" : " "}</span>
+                        {line.text || " "}
+                      </div>
+                    ))}
+                  </pre>
+                ) : (
+                  <pre className="receipt-text light">{activeReport.redactedOrFixedPayload}</pre>
+                )}
               </details>
 
               <div className="approve-panel">
@@ -888,7 +927,21 @@ export default function GuardianWorkspace() {
                 <code className="rule-id">receipt: {verifiedReceipt.receiptSha256.slice(0, 16)}</code>
               </div>
               <pre className="receipt-text">{verifiedReceipt.receiptText}</pre>
+              {receiptPngUrl && (
+                <div className="receipt-png-wrap" data-testid="receipt-png-preview">
+                  <img src={receiptPngUrl} alt="Pre-Action Audit Receipt Card" className="receipt-png-img" />
+                </div>
+              )}
               <div className="row gap wrap actions-row">
+                {receiptPngUrl && (
+                  <a
+                    href={receiptPngUrl}
+                    download={`bys-v2-${activeWf}-receipt-${verifiedReceipt.receiptSha256.slice(0, 8)}.png`}
+                    className="link primary-link"
+                  >
+                    Download PNG Receipt Card
+                  </a>
+                )}
                 <button
                   type="button"
                   className="primary"

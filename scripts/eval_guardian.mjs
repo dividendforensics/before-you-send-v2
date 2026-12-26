@@ -1,5 +1,6 @@
-// Runs the 60-case balanced synthetic False-Positive / False-Negative evaluation
-// through the real deterministic Guardian engine functions and writes eval/GUARDIAN_EVAL_RESULTS.md.
+// Runs BOTH eval/guardian_eval.json (60 cases) and eval/guardian_adversarial.json (40 cases)
+// = 100 balanced synthetic cases through the real deterministic Guardian engine functions,
+// and writes measured TP/TN/FP/FN/FPR/FNR tables to eval/GUARDIAN_EVAL_RESULTS.md.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -10,101 +11,150 @@ import {
 } from "../lib/guardian/index.ts";
 
 const ROOT = process.cwd();
-const SUITE_PATH = join(ROOT, "eval", "guardian_eval.json");
 const OUT_MD = join(ROOT, "eval", "GUARDIAN_EVAL_RESULTS.md");
 
 const synthSk = ["sk", "demo", "notreal00112233445566"].join("-");
-const suite = JSON.parse(readFileSync(SUITE_PATH, "utf8"));
+const synthGhp = ["ghp", "demo001122334455667788"].join("_");
+const synthB64Sk = Buffer.from(synthSk, "utf8").toString("base64");
+const synthB64Ghp = Buffer.from(synthGhp, "utf8").toString("base64");
+const synthUrlSk = encodeURIComponent(synthSk);
+const synthZwSk = `sk-\u200B${["demo", "notreal00112233445566"].join("-")}`;
 
-const buckets = {
-  all: { tp: 0, fp: 0, tn: 0, fn: 0 },
-  email: { tp: 0, fp: 0, tn: 0, fn: 0 },
-  share: { tp: 0, fp: 0, tn: 0, fn: 0 },
-  submission: { tp: 0, fp: 0, tn: 0, fn: 0 },
-};
-
-const fpCases = [];
-const fnCases = [];
-
-for (const c of suite.cases) {
-  let payload = c.payload;
-  if (c.workflow === "email" && typeof payload.body === "string" && payload.body.includes("__SYNTH_SK__")) {
-    payload = { ...payload, body: payload.body.replace("__SYNTH_SK__", synthSk) };
+function injectSynthetic(val) {
+  if (typeof val === "string") {
+    return val
+      .replaceAll("__SYNTH_SK__", synthSk)
+      .replaceAll("__SYNTH_B64_SK__", synthB64Sk)
+      .replaceAll("__SYNTH_B64_GHP__", synthB64Ghp)
+      .replaceAll("__SYNTH_URL_SK__", synthUrlSk)
+      .replaceAll("__SYNTH_ZW_SK__", synthZwSk);
   }
-  const rep =
-    c.workflow === "email"
-      ? evaluateEmailGate(payload, "2026-12-26T00:00:00Z")
-      : c.workflow === "share"
-        ? evaluateShareGate(payload, "2026-12-26T00:00:00Z")
-        : evaluateSubmissionGate(payload);
-
-  const actualBlocked = rep.gateDecision === "HOLD";
-  const want = Boolean(c.expectedBlocked);
-
-  const record = (b) => {
-    if (want && actualBlocked) b.tp += 1;
-    else if (!want && actualBlocked) b.fp += 1;
-    else if (!want && !actualBlocked) b.tn += 1;
-    else b.fn += 1;
-  };
-  record(buckets.all);
-  record(buckets[c.workflow]);
-
-  if (!want && actualBlocked) {
-    fpCases.push({ id: c.id, workflow: c.workflow, category: c.category, rules: rep.findings.filter((f) => f.severity === "block").map((f) => f.ruleId) });
-  } else if (want && !actualBlocked) {
-    fnCases.push({ id: c.id, workflow: c.workflow, category: c.category, decision: rep.gateDecision });
+  if (Array.isArray(val)) return val.map(injectSynthetic);
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) out[k] = injectSynthetic(v);
+    return out;
   }
+  return val;
+}
+
+function emptyBucket() {
+  return { tp: 0, fp: 0, tn: 0, fn: 0 };
 }
 
 function fmtRate(num, den) {
   return den === 0 ? "0/0 (n/a)" : `${num}/${den} (${((num / den) * 100).toFixed(1)}%)`;
 }
 
-const rows = ["all", "email", "share", "submission"].map((k) => {
-  const b = buckets[k];
-  return `| \`${k}\` | ${b.tp} | ${b.tn} | ${b.fp} | ${b.fn} | **${fmtRate(b.fp, b.fp + b.tn)}** | **${fmtRate(b.fn, b.fn + b.tp)}** |`;
-});
+function runSuite(filePath) {
+  const suite = JSON.parse(readFileSync(filePath, "utf8"));
+  const buckets = {
+    all: emptyBucket(),
+    email: emptyBucket(),
+    share: emptyBucket(),
+    submission: emptyBucket(),
+  };
+  const fpCases = [];
+  const fnCases = [];
+
+  for (const c of suite.cases) {
+    const payload = injectSynthetic(c.payload);
+    const rep =
+      c.workflow === "email"
+        ? evaluateEmailGate(payload, "2026-12-26T00:00:00Z")
+        : c.workflow === "share"
+          ? evaluateShareGate(payload, "2026-12-26T00:00:00Z")
+          : evaluateSubmissionGate(payload);
+
+    const actualBlocked = rep.gateDecision === "HOLD";
+    const want = Boolean(c.expectedBlocked);
+    const rec = (b) => {
+      if (want && actualBlocked) b.tp += 1;
+      else if (!want && actualBlocked) b.fp += 1;
+      else if (!want && !actualBlocked) b.tn += 1;
+      else b.fn += 1;
+    };
+    rec(buckets.all);
+    rec(buckets[c.workflow]);
+
+    if (!want && actualBlocked) {
+      fpCases.push({ id: c.id, suite: suite.suite, workflow: c.workflow, category: c.category, rules: rep.findings.filter((f) => f.severity === "block").map((f) => f.ruleId) });
+    } else if (want && !actualBlocked) {
+      fnCases.push({ id: c.id, suite: suite.suite, workflow: c.workflow, category: c.category, decision: rep.gateDecision });
+    }
+  }
+  return { name: suite.suite, total: suite.cases.length, buckets, fpCases, fnCases };
+}
+
+const s1 = runSuite(join(ROOT, "eval", "guardian_eval.json"));
+const s2 = runSuite(join(ROOT, "eval", "guardian_adversarial.json"));
+
+const combined = emptyBucket();
+for (const s of [s1, s2]) {
+  combined.tp += s.buckets.all.tp;
+  combined.tn += s.buckets.all.tn;
+  combined.fp += s.buckets.all.fp;
+  combined.fn += s.buckets.all.fn;
+}
+const allFp = [...s1.fpCases, ...s2.fpCases];
+const allFn = [...s1.fnCases, ...s2.fnCases];
+const totalCases = s1.total + s2.total;
+
+function row(label, b) {
+  return `| \`${label}\` | ${b.tp} | ${b.tn} | ${b.fp} | ${b.fn} | **${fmtRate(b.fp, b.fp + b.tn)}** | **${fmtRate(b.fn, b.fn + b.tp)}** |`;
+}
 
 const md = [
-  "# Before You Send 2.0 — Offline FP / FN Evaluation Results",
+  "# Before You Send 2.0 — 100-Case Offline FP / FN Evaluation Results",
   "",
-  `> Generated by \`node --experimental-strip-types scripts/eval_guardian.mjs\` directly from \`eval/guardian_eval.json\` (${suite.cases.length} synthetic cases: 30 benign, 30 risky).`,
-  "> **No hardcoded metrics.** Hard adversarial cases are intentionally included to report honest limits of the `$0` deterministic offline engine.",
+  `> Generated by \`node --experimental-strip-types scripts/eval_guardian.mjs\` directly from \`eval/guardian_eval.json\` (${s1.total}) and \`eval/guardian_adversarial.json\` (${s2.total}).`,
+  "> **No hardcoded metrics.** Hard adversarial cases are intentionally included to disclose real limits of the `$0` deterministic offline engine.",
   "",
-  "## Summary Table (Blocking Decision = `HOLD`)",
+  "## Combined Summary (Blocking Decision = `HOLD`)",
   "",
   "| Scope | TP (risky blocked) | TN (benign passed) | FP (benign blocked) | FN (risky missed) | False Positive Rate (`FP/(FP+TN)`) | False Negative Rate (`FN/(FN+TP)`) |",
   "| --- | ---: | ---: | ---: | ---: | --- | --- |",
-  ...rows,
+  row(`combined (${totalCases})`, combined),
+  row(`base (${s1.total})`, s1.buckets.all),
+  row(`adversarial (${s2.total})`, s2.buckets.all),
+  row("base:email", s1.buckets.email),
+  row("base:share", s1.buckets.share),
+  row("base:submission", s1.buckets.submission),
+  row("adv:email", s2.buckets.email),
+  row("adv:share", s2.buckets.share),
+  row("adv:submission", s2.buckets.submission),
   "",
-  `## Observed False Positives (${fpCases.length})`,
+  `## Observed False Positives (${allFp.length})`,
   "",
-  ...(fpCases.length === 0
+  ...(allFp.length === 0
     ? ["- None."]
-    : fpCases.map((f) => `- \`${f.id}\` (\`${f.workflow}\`, \`${f.category}\`) — triggered: ${f.rules.map((r) => `\`${r}\``).join(", ")}`)),
+    : allFp.map((f) => `- \`${f.id}\` (\`${f.workflow}\`, \`${f.category}\`) — triggered: ${f.rules.map((r) => `\`${r}\``).join(", ")}`)),
   "",
-  `## Observed False Negatives (${fnCases.length})`,
+  `## Observed False Negatives (${allFn.length})`,
   "",
-  ...(fnCases.length === 0
+  ...(allFn.length === 0
     ? ["- None."]
-    : fnCases.map((f) => `- \`${f.id}\` (\`${f.workflow}\`, \`${f.category}\`) — returned: \`${f.decision}\``)),
+    : allFn.map((f) => `- \`${f.id}\` (\`${f.workflow}\`, \`${f.category}\`) — returned: \`${f.decision}\``)),
   "",
   "## Limits Disclosed by This Benchmark",
   "",
-  "- **Synthetic self-authored suite:** These 60 cases were written alongside the engine, not by an independent external red team.",
-  "- **Offline deterministic limits:** Obfuscated/base64 secrets, paraphrased meaning errors without lexical contradiction, non-standard JSON permission schemas, and filename-based public-vs-private README ambiguity require either AI/Bedrock semantic review or explicit user-supplied policy tags.",
+  "- **Self-authored synthetic suite:** All 100 cases were authored alongside the engine, not by an independent external red team.",
+  "- **Offline deterministic limits:** Split-line secrets across newlines and paraphrased semantic contradictions (without lexical/numeric overlap) require AI/Bedrock semantic verification or AST/compiler-level dataflow analysis.",
+  "- **Conservative default policy:** Public `README.md` triggers `HOLD` unless explicitly added to `allowPublicFilenames` (see `sh-b10` vs `adv-b11`).",
   "",
 ].join("\n");
 
 writeFileSync(OUT_MD, md, "utf8");
 
-console.log(`GUARDIAN_EVAL cases=${suite.cases.length} TP=${buckets.all.tp} TN=${buckets.all.tn} FP=${buckets.all.fp} FN=${buckets.all.fn}`);
-console.log(`FPR=${fmtRate(buckets.all.fp, buckets.all.fp + buckets.all.tn)} FNR=${fmtRate(buckets.all.fn, buckets.all.fn + buckets.all.tp)}`);
-for (const f of fpCases) console.log(`  FP: ${f.id} (${f.category}) -> ${f.rules.join(",")}`);
-for (const f of fnCases) console.log(`  FN: ${f.id} (${f.category}) -> ${f.decision}`);
-if (suite.cases.length !== 60) {
-  console.error(`FAIL: expected 60 eval cases, got ${suite.cases.length}`);
+console.log(`GUARDIAN_EVAL_100 total=${totalCases} TP=${combined.tp} TN=${combined.tn} FP=${combined.fp} FN=${combined.fn}`);
+console.log(`FPR=${fmtRate(combined.fp, combined.fp + combined.tn)} FNR=${fmtRate(combined.fn, combined.fn + combined.tp)}`);
+console.log(`  BASE(${s1.total}): TP=${s1.buckets.all.tp} TN=${s1.buckets.all.tn} FP=${s1.buckets.all.fp} FN=${s1.buckets.all.fn}`);
+console.log(`  ADV(${s2.total}):  TP=${s2.buckets.all.tp} TN=${s2.buckets.all.tn} FP=${s2.buckets.all.fp} FN=${s2.buckets.all.fn}`);
+for (const f of allFp) console.log(`  FP: ${f.id} (${f.category}) -> ${f.rules.join(",")}`);
+for (const f of allFn) console.log(`  FN: ${f.id} (${f.category}) -> ${f.decision}`);
+
+if (totalCases !== 100) {
+  console.error(`FAIL: expected 100 total eval cases, got ${totalCases}`);
   process.exit(1);
 }
-console.log("GUARDIAN_EVAL=DONE");
+console.log("GUARDIAN_EVAL_100=DONE");

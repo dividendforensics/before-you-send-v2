@@ -424,3 +424,98 @@ test("regression: existing submission from a DIFFERENT competition unique ID doe
   assert.equal(rep.findings.some((f) => f.ruleId === "SUBMISSION_DUPLICATE_ENTRY"), false);
   assert.equal(rep.gateDecision, "CLEAR");
 });
+
+import { computeLineDiff } from "../lib/guardian/index.ts";
+
+test("obfuscated Base64, URL-encoded, and zero-width evasion secrets are detected and redacted without false-positives on image data URIs", () => {
+  const synthKey = ["sk", "demo", "notreal00112233445566"].join("-");
+  const b64 = Buffer.from(synthKey, "utf8").toString("base64");
+  const urlEnc = encodeURIComponent(synthKey);
+  const zw = `sk-\u200B${["demo", "notreal00112233445566"].join("-")}`;
+
+  for (const sample of [b64, urlEnc, zw]) {
+    const rep = evaluateEmailGate({
+      senderEmail: "dev@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "team@northwind.example",
+      subject: "Evasion test",
+      body: `payload=${sample}`,
+      attachments: "",
+      sourceFacts: "",
+      spendApproved: false,
+    });
+    assert.equal(rep.gateDecision, "HOLD", `failed to block obfuscated sample len=${sample.length}`);
+    assert.equal(rep.redactedOrFixedPayload.includes(sample), false, "redacted payload must remove obfuscated token");
+  }
+
+  // Must NOT false-positive on data:image/png;base64,... or ordinary base64 text
+  const benignRep = evaluateEmailGate({
+    senderEmail: "dev@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    subject: "Assets",
+    body: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg== and SGVsbG8gV29ybGQh",
+    attachments: "",
+    sourceFacts: "",
+    spendApproved: false,
+  });
+  assert.equal(benignRep.gateDecision, "CLEAR");
+});
+
+test("share gate detects AWS S3 Principal '*', IAM wildcard admin, generic public ACL, and honors allowPublicFilenames", () => {
+  const s3Rep = evaluateShareGate({
+    rawPayload: JSON.stringify({
+      Version: "2012-10-17",
+      Statement: [
+        { Effect: "Allow", Principal: "*", Action: "s3:GetObject", Resource: "arn:aws:s3:::demo/*" },
+        { Effect: "Allow", Action: "*", Resource: "*" },
+      ],
+      files: [{ fileName: "PRIVATE_ROADMAP.md", isPublic: true, canEdit: true }],
+    }),
+    creditExpiryIso: "",
+    judgingEndIso: "",
+  });
+  const rules = new Set(s3Rep.findings.map((f) => f.ruleId));
+  assert.ok(rules.has("SHARE_S3_PUBLIC_POLICY"));
+  assert.ok(rules.has("SHARE_IAM_WILDCARD_ADMIN"));
+  assert.ok(rules.has("SHARE_GENERIC_PUBLIC_ACL"));
+
+  // Allowlist permits intentionally public README.md
+  const readmeRaw = JSON.stringify({
+    items: [{ id: "rm1", name: "README.md", mimeType: "text/markdown", permissions: [{ id: "anyoneWithLink", type: "anyone", role: "reader" }] }],
+  });
+  assert.equal(evaluateShareGate({ rawPayload: readmeRaw, creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "HOLD");
+  assert.equal(
+    evaluateShareGate({ rawPayload: readmeRaw, creditExpiryIso: "", judgingEndIso: "", allowPublicFilenames: "README.md" }).gateDecision,
+    "CLEAR",
+  );
+});
+
+test("computeLineDiff identifies unchanged, removed, and added lines cleanly", () => {
+  const d = computeLineDiff("line1\nsecret=abc\nline3", "line1\nsecret=[REDACTED]\nline3\nline4");
+  assert.ok(d.some((x) => x.kind === "same" && x.text === "line1"));
+  assert.ok(d.some((x) => x.kind === "removed" && x.text === "secret=abc"));
+  assert.ok(d.some((x) => x.kind === "added" && x.text === "secret=[REDACTED]"));
+  assert.ok(d.some((x) => x.kind === "added" && x.text === "line4"));
+});
+
+test("submission gate handles PT (-08:00) vs KST (+09:00) deadline boundaries precisely", () => {
+  const base = {
+    ...SUBMISSION_PRESET,
+    existingSubmissions: "",
+    existingSubmissionIds: "",
+    competitionId: "tz-check",
+    buildWindowStartIso: "",
+    deadlineIso: "2027-01-15T23:59:00-08:00", // = 2027-01-16T16:59:00+09:00
+    preKickoffCodeRule: "allowed" as const,
+    youtubeTitle: "TZ Demo",
+    youtubeDescription: "Clean",
+    requiredHashtag: "",
+    videoDurationSec: 60,
+    freeCreditExpiryIso: "",
+    judgingEndIso: "",
+    hasLicense: true,
+  };
+  assert.equal(evaluateSubmissionGate({ ...base, nowIso: "2027-01-16T15:00:00+09:00" }).gateDecision, "REVIEW");
+  assert.equal(evaluateSubmissionGate({ ...base, nowIso: "2027-01-16T17:01:00+09:00" }).gateDecision, "HOLD");
+});

@@ -1,10 +1,17 @@
-// Deterministic secret, credential, PII, and sensitive-strategy detectors.
+// Deterministic secret, credential, PII, obfuscated token, and sensitive-strategy detectors.
 
 export interface SensitiveHit {
   ruleId: string;
   label: string;
   match: string;
   kind: "secret" | "pii" | "strategy" | "url_param";
+}
+
+const ZERO_WIDTH_RE = /[\u200B\u200C\u200D\u2060\uFEFF\u00AD]/g;
+
+/** Strips invisible zero-width Unicode characters used to evade naive string scanners. */
+export function stripZeroWidth(text: string): string {
+  return text.replace(ZERO_WIDTH_RE, "");
 }
 
 const API_KEY_PATTERNS: Array<{ ruleId: string; label: string; regex: RegExp }> = [
@@ -56,10 +63,10 @@ const STRATEGY_MARKERS: RegExp[] = [
 ];
 
 const OUID_PATTERN = /[?&]ouid=[A-Za-z0-9_-]+/gi;
-
 const PHONE_PATTERN = /\b(?:\+?82[- ]?10|01[016789])[- ]?\d{3,4}[- ]?\d{4}\b/g;
-
 const CARD_CANDIDATE_PATTERN = /\b(?:\d{4}[ -]?){3}\d{4}\b/g;
+const BASE64_CANDIDATE_RE = /\b[A-Za-z0-9+/]{24,256}={0,2}\b/g;
+const URL_ENC_CANDIDATE_RE = /(?:[A-Za-z0-9_.~-]|%[0-9A-Fa-f]{2}){20,256}/g;
 
 /** Standard Luhn checksum for payment card candidate validation. */
 export function passesLuhn(digitsOnly: string): boolean {
@@ -78,46 +85,149 @@ export function passesLuhn(digitsOnly: string): boolean {
   return sum % 10 === 0;
 }
 
-/** Scans text for verbatim secrets, Luhn-validated cards, phone numbers, and confidential markers. */
+function safeDecodeBase64(token: string): string | null {
+  try {
+    if (typeof atob === "function") {
+      const bin = atob(token);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    }
+    if (typeof Buffer !== "undefined") {
+      return Buffer.from(token, "base64").toString("utf8");
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function isPrintableAsciiOrUtf8(s: string): boolean {
+  if (!s || s.length < 16) return false;
+  let printable = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if ((c >= 32 && c <= 126) || c === 9 || c === 10 || c === 13) printable += 1;
+  }
+  return printable / s.length >= 0.9;
+}
+
+function matchesRawSecretOrCard(decoded: string): string | null {
+  for (const p of API_KEY_PATTERNS) {
+    p.regex.lastIndex = 0;
+    if (p.regex.test(decoded)) return p.label;
+  }
+  CARD_CANDIDATE_PATTERN.lastIndex = 0;
+  let cm: RegExpExecArray | null;
+  while ((cm = CARD_CANDIDATE_PATTERN.exec(decoded)) !== null) {
+    if (passesLuhn(cm[0].replace(/[ -]/g, ""))) return "Payment card number (Luhn valid)";
+  }
+  return null;
+}
+
+/** Detects Base64- and URL-encoded secrets while ignoring data:image/ URIs and ordinary text. */
+function detectObfuscatedSecrets(text: string): SensitiveHit[] {
+  const hits: SensitiveHit[] = [];
+  const seen = new Set<string>();
+  const cleaned = text.replace(/data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+/gi, " ");
+
+  BASE64_CANDIDATE_RE.lastIndex = 0;
+  let bm: RegExpExecArray | null;
+  while ((bm = BASE64_CANDIDATE_RE.exec(cleaned)) !== null) {
+    const token = bm[0];
+    if (seen.has(token)) continue;
+    const decoded = safeDecodeBase64(token);
+    if (!decoded || !isPrintableAsciiOrUtf8(decoded)) continue;
+    const found = matchesRawSecretOrCard(stripZeroWidth(decoded));
+    if (found) {
+      seen.add(token);
+      hits.push({
+        ruleId: "SECRET_OBFUSCATED_ENCODING",
+        label: `Base64-encoded secret (${found})`,
+        match: token,
+        kind: "secret",
+      });
+    }
+  }
+
+  URL_ENC_CANDIDATE_RE.lastIndex = 0;
+  let um: RegExpExecArray | null;
+  while ((um = URL_ENC_CANDIDATE_RE.exec(cleaned)) !== null) {
+    const token = um[0];
+    if (!token.includes("%") || seen.has(token)) continue;
+    try {
+      const decoded = decodeURIComponent(token);
+      const found = matchesRawSecretOrCard(stripZeroWidth(decoded));
+      if (found) {
+        seen.add(token);
+        hits.push({
+          ruleId: "SECRET_OBFUSCATED_ENCODING",
+          label: `URL-encoded secret (${found})`,
+          match: token,
+          kind: "secret",
+        });
+      }
+    } catch {
+      // Ignore malformed percent-encoding.
+    }
+  }
+
+  return hits;
+}
+
+/** Scans text for verbatim secrets, obfuscated tokens, Luhn-validated cards, phones, and confidential markers. */
 export function detectSensitiveItems(text: string): SensitiveHit[] {
   const hits: SensitiveHit[] = [];
   if (!text) return hits;
 
+  const normalized = stripZeroWidth(text);
+  const seen = new Set<string>();
+  const pushUnique = (hit: SensitiveHit) => {
+    const key = `${hit.ruleId}:${hit.match}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    hits.push(hit);
+  };
+
   for (const p of API_KEY_PATTERNS) {
     p.regex.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = p.regex.exec(text)) !== null) {
-      hits.push({ ruleId: p.ruleId, label: p.label, match: m[0], kind: "secret" });
+    while ((m = p.regex.exec(normalized)) !== null) {
+      pushUnique({ ruleId: p.ruleId, label: p.label, match: m[0], kind: "secret" });
     }
+  }
+
+  for (const ob of detectObfuscatedSecrets(normalized)) {
+    pushUnique(ob);
   }
 
   CARD_CANDIDATE_PATTERN.lastIndex = 0;
   let cm: RegExpExecArray | null;
-  while ((cm = CARD_CANDIDATE_PATTERN.exec(text)) !== null) {
+  while ((cm = CARD_CANDIDATE_PATTERN.exec(normalized)) !== null) {
     const digits = cm[0].replace(/[ -]/g, "");
     if (passesLuhn(digits)) {
-      hits.push({ ruleId: "PII_CARD_NUMBER", label: "Payment card number (Luhn valid)", match: cm[0], kind: "pii" });
+      pushUnique({ ruleId: "PII_CARD_NUMBER", label: "Payment card number (Luhn valid)", match: cm[0], kind: "pii" });
     }
   }
 
   PHONE_PATTERN.lastIndex = 0;
   let pm: RegExpExecArray | null;
-  while ((pm = PHONE_PATTERN.exec(text)) !== null) {
-    hits.push({ ruleId: "PII_PHONE_NUMBER", label: "Personal mobile phone number", match: pm[0], kind: "pii" });
+  while ((pm = PHONE_PATTERN.exec(normalized)) !== null) {
+    pushUnique({ ruleId: "PII_PHONE_NUMBER", label: "Personal mobile phone number", match: pm[0], kind: "pii" });
   }
 
   for (const rx of STRATEGY_MARKERS) {
     rx.lastIndex = 0;
     let sm: RegExpExecArray | null;
-    while ((sm = rx.exec(text)) !== null) {
-      hits.push({ ruleId: "STRATEGY_CONFIDENTIAL_MARKER", label: "Confidential / unreleased strategy marker", match: sm[0], kind: "strategy" });
+    while ((sm = rx.exec(normalized)) !== null) {
+      pushUnique({ ruleId: "STRATEGY_CONFIDENTIAL_MARKER", label: "Confidential / unreleased strategy marker", match: sm[0], kind: "strategy" });
     }
   }
 
   OUID_PATTERN.lastIndex = 0;
   let om: RegExpExecArray | null;
-  while ((om = OUID_PATTERN.exec(text)) !== null) {
-    hits.push({ ruleId: "URL_OUID_PARAM", label: "Google account identifier parameter (ouid)", match: om[0], kind: "url_param" });
+  while ((om = OUID_PATTERN.exec(normalized)) !== null) {
+    pushUnique({ ruleId: "URL_OUID_PARAM", label: "Google account identifier parameter (ouid)", match: om[0], kind: "url_param" });
   }
 
   return hits;
@@ -135,9 +245,9 @@ export function stripOuidParams(text: string): { cleaned: string; removedCount: 
   return { cleaned, removedCount };
 }
 
-/** Replaces detected secrets and PII tokens with deterministic redaction placeholders. */
+/** Replaces detected secrets, obfuscated tokens, and PII tokens with deterministic redaction placeholders. */
 export function redactSensitiveText(text: string): { redacted: string; count: number } {
-  let out = text;
+  let out = stripZeroWidth(text);
   let count = 0;
 
   for (const p of API_KEY_PATTERNS) {
@@ -146,6 +256,13 @@ export function redactSensitiveText(text: string): { redacted: string; count: nu
       count += 1;
       return `[REDACTED_${p.ruleId}]`;
     });
+  }
+
+  for (const ob of detectObfuscatedSecrets(out)) {
+    if (out.includes(ob.match)) {
+      out = out.split(ob.match).join("[REDACTED_SECRET_OBFUSCATED_ENCODING]");
+      count += 1;
+    }
   }
 
   CARD_CANDIDATE_PATTERN.lastIndex = 0;

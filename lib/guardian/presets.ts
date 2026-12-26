@@ -45,6 +45,17 @@ export const SHARE_PRESET: ShareGateInput = {
           permissions: [{ id: "anyoneWithLink", type: "anyone", role: "writer" }],
         },
       ],
+      awsBucketPolicySample: {
+        Version: "2012-10-17",
+        Statement: [
+          {
+            Effect: "Allow",
+            Principal: "*",
+            Action: "s3:GetObject",
+            Resource: "arn:aws:s3:::demo-private-drafts/*",
+          },
+        ],
+      },
       notes: `Share link: https://drive.google.com/file/d/demo-file/view?${SYNTHETIC_OUID}&usp=sharing | overage: true | Route 53 Hosted Zone | 7-day inactivity pause`,
     },
     null,
@@ -52,6 +63,7 @@ export const SHARE_PRESET: ShareGateInput = {
   ),
   creditExpiryIso: "2026-12-31T23:59:00Z",
   judgingEndIso: "2027-01-07T23:59:00Z",
+  allowPublicFilenames: "",
 };
 
 export const SUBMISSION_PRESET: SubmissionGateInput = {

@@ -1,11 +1,11 @@
-// Deterministic Share / Google Drive Exposure & Billing Cliff Gate ($0 offline engine).
+// Deterministic Share / Google Drive Exposure, AWS S3/IAM Policy, Generic ACL & Billing Cliff Gate ($0 offline engine).
 
 import { canonicalStringify, sha256Hex } from "./sha256.ts";
 import { detectSensitiveItems, redactSensitiveText, stripOuidParams } from "./secrets.ts";
 import { SCOPE_BOUNDARY_NOTICE, type Finding, type GateDecision, type GuardianReport, type ShareGateInput } from "./types.ts";
 
 const SENSITIVE_NAME_PATTERN =
-  /(readme|blueprint|checklist|strategy|master_handoff|_archive|self_test_private|muse-submission-pack|\.env|secret|credential|keystore)/i;
+  /(readme|blueprint|checklist|strategy|master_handoff|_archive|self_test_private|muse-submission-pack|\.env|secret|credential|keystore|roadmap)/i;
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 
@@ -27,6 +27,16 @@ function decisionOf(findings: Finding[]): GateDecision {
   if (findings.some((f) => f.severity === "block")) return "HOLD";
   if (findings.some((f) => f.severity === "warn")) return "REVIEW";
   return "CLEAR";
+}
+
+function parseAllowlist(raw?: string): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(/[\n,;]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
 }
 
 function extractDriveItems(raw: string): DriveItem[] | null {
@@ -60,8 +70,160 @@ function extractDriveItems(raw: string): DriveItem[] | null {
   }
 }
 
+function scanGenericAclAndAwsPolicies(raw: string, allowlist: Set<string>, findings: Finding[]) {
+  const s3PubBlockFalse = /"?(?:BlockPublicAcls|IgnorePublicAcls|BlockPublicPolicy|RestrictPublicBuckets|public_access_block)"?\s*[:=]\s*false/i.exec(raw);
+  if (s3PubBlockFalse) {
+    findings.push({
+      id: "sh-s3-block-false",
+      workflow: "share",
+      ruleId: "SHARE_S3_PUBLIC_POLICY",
+      severity: "block",
+      title: "AWS S3 public access block disabled",
+      evidence: s3PubBlockFalse[0],
+      explanation: "Disabling S3 Block Public Access allows bucket objects to be exposed publicly.",
+      suggestedFix: "Set BlockPublicAcls, IgnorePublicAcls, BlockPublicPolicy, and RestrictPublicBuckets to true.",
+      autoFixable: false,
+      fieldPath: "rawPayload",
+    });
+  }
+
+  // Try JSON AST inspection for AWS IAM / S3 statements & generic ACL objects
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+
+  let aclSeq = 0;
+  const visited = new Set<object>();
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    if (visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+
+    const obj = node as Record<string, unknown>;
+
+    // AWS S3 / IAM Policy Statement checks
+    const effect = typeof obj.Effect === "string" ? obj.Effect : "";
+    if (effect.toLowerCase() === "allow") {
+      const principal = obj.Principal;
+      const isWildcardPrincipal =
+        principal === "*" ||
+        (principal &&
+          typeof principal === "object" &&
+          !Array.isArray(principal) &&
+          Object.values(principal as Record<string, unknown>).some((v) => v === "*" || (Array.isArray(v) && v.includes("*"))));
+
+      if (isWildcardPrincipal) {
+        aclSeq += 1;
+        findings.push({
+          id: `sh-s3-pub-${aclSeq}`,
+          workflow: "share",
+          ruleId: "SHARE_S3_PUBLIC_POLICY",
+          severity: "block",
+          title: "AWS policy grants public Allow to Principal '*'",
+          evidence: JSON.stringify({ Effect: obj.Effect, Principal: obj.Principal, Action: obj.Action ?? "" }).slice(0, 180),
+          explanation: "Allowing Principal '*' opens the S3 bucket or resource to anyone on the internet.",
+          suggestedFix: "Restrict Principal to specific IAM role/account ARNs and keep S3 Block Public Access enabled.",
+          autoFixable: false,
+          fieldPath: "rawPayload",
+        });
+      }
+
+      const actions = Array.isArray(obj.Action) ? obj.Action : [obj.Action];
+      const resources = Array.isArray(obj.Resource) ? obj.Resource : [obj.Resource];
+      const hasStarAction = actions.some((a) => a === "*" || (typeof a === "string" && a.endsWith(":*")));
+      const hasStarResource = resources.some((r) => r === "*");
+      if (actions.some((a) => a === "*") && hasStarResource) {
+        aclSeq += 1;
+        findings.push({
+          id: `sh-iam-star-${aclSeq}`,
+          workflow: "share",
+          ruleId: "SHARE_IAM_WILDCARD_ADMIN",
+          severity: "block",
+          title: "AWS IAM wildcard admin policy (Action '*' on Resource '*')",
+          evidence: JSON.stringify({ Effect: obj.Effect, Action: obj.Action, Resource: obj.Resource }).slice(0, 180),
+          explanation: "Granting Action '*' on Resource '*' gives unrestricted access across AWS services and violates least privilege.",
+          suggestedFix: "Scope Action to required operations (e.g., bedrock:InvokeModel) and Resource to exact ARNs.",
+          autoFixable: false,
+          fieldPath: "rawPayload",
+        });
+      } else if (hasStarAction && hasStarResource) {
+        aclSeq += 1;
+        findings.push({
+          id: `sh-iam-svcstar-${aclSeq}`,
+          workflow: "share",
+          ruleId: "SHARE_IAM_WILDCARD_ADMIN",
+          severity: "warn",
+          title: "Broad AWS IAM service wildcard on Resource '*'",
+          evidence: JSON.stringify({ Effect: obj.Effect, Action: obj.Action, Resource: obj.Resource }).slice(0, 180),
+          explanation: "Service-wide wildcard permissions on '*' expand the blast radius if credentials leak.",
+          suggestedFix: "Narrow Action and Resource to the minimum required ARNs.",
+          autoFixable: false,
+          fieldPath: "rawPayload",
+        });
+      }
+    }
+
+    // Generic non-Drive JSON ACL objects ({ isPublic: true, canEdit: true, fileName: ... })
+    const fileLabel =
+      typeof obj.fileName === "string"
+        ? obj.fileName
+        : typeof obj.name === "string"
+          ? obj.name
+          : typeof obj.path === "string"
+            ? obj.path
+            : "";
+    const isAllowlisted = fileLabel ? allowlist.has(fileLabel.toLowerCase()) : false;
+    const isPublic =
+      obj.isPublic === true ||
+      (typeof obj.visibility === "string" && obj.visibility.toLowerCase() === "public") ||
+      (typeof obj.publicAccess === "string" && /write|edit|read_write/i.test(obj.publicAccess));
+    const canEdit = obj.canEdit === true || (typeof obj.publicAccess === "string" && /write|edit/i.test(obj.publicAccess));
+
+    if (isPublic && !isAllowlisted && (canEdit || (fileLabel && SENSITIVE_NAME_PATTERN.test(fileLabel)) || obj.visibility === "public")) {
+      aclSeq += 1;
+      findings.push({
+        id: `sh-acl-${aclSeq}`,
+        workflow: "share",
+        ruleId: "SHARE_GENERIC_PUBLIC_ACL",
+        severity: "block",
+        title: `Public ACL exposure${fileLabel ? ` on ${fileLabel}` : ""}${canEdit ? " (editable)" : ""}`,
+        evidence: JSON.stringify({
+          ...(fileLabel ? { file: fileLabel } : {}),
+          ...(obj.isPublic !== undefined ? { isPublic: obj.isPublic } : {}),
+          ...(obj.canEdit !== undefined ? { canEdit: obj.canEdit } : {}),
+          ...(obj.visibility !== undefined ? { visibility: obj.visibility } : {}),
+          ...(obj.publicAccess !== undefined ? { publicAccess: obj.publicAccess } : {}),
+        }).slice(0, 180),
+        explanation: canEdit
+          ? "A public item also permits editing/writing by unauthenticated viewers."
+          : "This generic ACL entry marks a sensitive or internal resource as publicly accessible.",
+        suggestedFix: canEdit
+          ? "Disable public write/edit permissions and restrict access to named accounts."
+          : "Switch visibility to private, or explicitly add the filename to Allowlisted Public Filenames if intentional.",
+        autoFixable: false,
+        fieldPath: "rawPayload",
+      });
+    }
+
+    for (const v of Object.values(obj)) walk(v);
+  };
+
+  walk(parsed);
+}
+
 export function evaluateShareGate(input: ShareGateInput, nowIso?: string): GuardianReport {
   const findings: Finding[] = [];
+  const allowlist = parseAllowlist(input.allowPublicFilenames);
   const uninspectedNotice: string[] = [
     "Does not connect to Google Drive or AWS APIs directly; inspects only the pasted JSON, URLs, or config text.",
   ];
@@ -76,6 +238,7 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
     const cmdFixes: string[] = [];
     driveItems.forEach((item, idx) => {
       const perms = item.permissions ?? [];
+      const isAllowlisted = allowlist.has((item.name ?? "").toLowerCase());
       for (const perm of perms) {
         if (perm.type !== "anyone") continue;
         const role = (perm.role ?? "reader").toLowerCase();
@@ -98,7 +261,7 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
             autoFixable: true,
             fieldPath: `items[${idx}].permissions`,
           });
-        } else if (isFolder || isSensitive) {
+        } else if ((isFolder || isSensitive) && !isAllowlisted) {
           const cmd = `gdrive mutate remove-permission ${item.id} ${permId}`;
           cmdFixes.push(cmd);
           findings.push({
@@ -138,10 +301,13 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
       fixedText = `${fixedText}\n\n# Suggested permission remediation commands (review before running):\n${cmdFixes.join("\n")}`;
     }
   } else {
-    uninspectedNotice.push("Input was not recognized as Google Drive permissions JSON; permission-object rules skipped.");
+    uninspectedNotice.push("Input was not recognized as Google Drive permissions JSON; Drive permission-object rules skipped.");
   }
 
-  // 2. ouid query param stripping
+  // 2. AWS S3 public policy, IAM wildcard admin, and generic JSON ACL checks
+  scanGenericAclAndAwsPolicies(input.rawPayload, allowlist, findings);
+
+  // 3. ouid query param stripping
   const ouidRes = stripOuidParams(fixedText);
   if (ouidRes.removedCount > 0) {
     const match = input.rawPayload.match(/[?&]ouid=[A-Za-z0-9_-]+/i);
@@ -160,7 +326,7 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
     fixedText = ouidRes.cleaned;
   }
 
-  // 3. Secrets / PII / confidential markers in raw payload
+  // 4. Secrets / obfuscated tokens / PII / confidential markers in raw payload
   const sens = detectSensitiveItems(input.rawPayload);
   let secretSeq = 0;
   for (const hit of sens) {
@@ -176,7 +342,7 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
       explanation:
         hit.kind === "strategy"
           ? "Unreleased strategy or confidential marker detected inside content prepared for sharing."
-          : "Credential, key, or personal identifier detected inside content prepared for sharing.",
+          : "Credential, key, obfuscated token, or personal identifier detected inside content prepared for sharing.",
       suggestedFix:
         hit.kind === "strategy"
           ? "Move this content to an owner-only folder before sharing."
@@ -192,7 +358,7 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
     fixedText = red.redacted;
   }
 
-  // 4. Billing cliff / paid add-on / overage text checks
+  // 5. Billing cliff / paid add-on / overage text checks
   const billingPatterns: Array<{ id: string; severity: "block" | "warn"; title: string; regex: RegExp; explanation: string; fix: string }> = [
     {
       id: "sh-bill-overage",
@@ -246,7 +412,7 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
     }
   }
 
-  // 5. Optional credit expiry vs judging end check
+  // 6. Optional credit expiry vs judging end check
   if (input.creditExpiryIso.trim() && input.judgingEndIso.trim()) {
     const exp = Date.parse(input.creditExpiryIso);
     const end = Date.parse(input.judgingEndIso);
