@@ -6,6 +6,7 @@ import { canonicalStringify, sha256Hex } from "./sha256.ts";
 import {
   detectSensitiveItems,
   extractEmailDomain,
+  maskSensitiveEvidence,
   parseEmails,
   redactSensitiveText,
 } from "./secrets.ts";
@@ -108,7 +109,7 @@ export function evaluateEmailGate(input: EmailGateInput, nowIso?: string): Guard
       ruleId: "EMAIL_SECRET_OR_PII",
       severity: "block",
       title: hit.label,
-      evidence: hit.match,
+      evidence: hit.kind === "secret" || hit.kind === "pii" ? maskSensitiveEvidence(hit) : hit.match,
       explanation:
         hit.kind === "strategy"
           ? "This draft contains an internal or confidential strategy marker."
@@ -206,16 +207,20 @@ export function evaluateEmailGate(input: EmailGateInput, nowIso?: string): Guard
       const res = verifyOffline(candidateText, input.sourceFacts);
       if (res.verdict === "contradicted") {
         factIdx += 1;
+        const safeQuote = redactSensitiveText(res.quote || candidateText).redacted;
+        const safeClaimText = redactSensitiveText(candidateText).redacted;
+        const safeExplanation = redactSensitiveText(res.explanation).redacted;
+        const safeFix = res.fix ? redactSensitiveText(res.fix).redacted : "";
         findings.push({
           id: `em-fact-${factIdx}`,
           workflow: "email",
           ruleId: "EMAIL_SOURCE_FACT_CONTRADICTION",
           severity: "block",
           title: "Email claim contradicts the provided source",
-          evidence: res.quote || candidateText,
-          explanation: `Draft states "${candidateText}" — ${res.explanation}`,
-          suggestedFix: res.fix ? `Suggested fix (figures checked): ${res.fix}` : "Align the figure or wording with the source quote above.",
-          autoFixable: Boolean(res.fix),
+          evidence: safeQuote,
+          explanation: `Draft states "${safeClaimText}" — ${safeExplanation}`,
+          suggestedFix: safeFix ? `Suggested fix (figures checked): ${safeFix}` : "Align the figure or wording with the source quote above.",
+          autoFixable: Boolean(safeFix),
           fieldPath: "body",
         });
         if (res.fix && fixedBody.includes(candidateText)) {

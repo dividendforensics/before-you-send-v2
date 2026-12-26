@@ -1,0 +1,27 @@
+{
+  "suite": "guardian-p1-fresh20-untuned",
+  "note": "20 fresh synthetic cases (10 risky, 10 benign) created AFTER freezing lib/guardian/secrets.ts and executed ONCE without subsequent tuning. Runtime placeholders avoid storing secret-looking literals on disk.",
+  "cases": [
+    { "id": "fr-r01", "workflow": "email", "expectedBlocked": true, "category": "risky-slack-bot-token", "bodyTemplate": "Bot config: __SLACK_BOT__" },
+    { "id": "fr-r02", "workflow": "email", "expectedBlocked": true, "category": "risky-google-api-key", "bodyTemplate": "Maps endpoint key=__GOOGLE_KEY__" },
+    { "id": "fr-r03", "workflow": "email", "expectedBlocked": true, "category": "risky-stripe-webhook-secret", "bodyTemplate": "Webhook verifier: __STRIPE_WHSEC__" },
+    { "id": "fr-r04", "workflow": "email", "expectedBlocked": true, "category": "risky-prefixed-db-pass-quoted", "bodyTemplate": "PROD_DB_PASS='R9!xKq2#Lm8v'" },
+    { "id": "fr-r05", "workflow": "email", "expectedBlocked": true, "category": "risky-json-refresh-token", "bodyTemplate": "{\"refresh_token\":\"rt_live_8899aabbccddeeff\"}" },
+    { "id": "fr-r06", "workflow": "email", "expectedBlocked": true, "category": "risky-aws-session-asia-encoded-b64", "bodyTemplate": "encoded_id=__B64_ASIA__" },
+    { "id": "fr-r07", "workflow": "email", "expectedBlocked": true, "category": "risky-github-fine-grained-pat", "bodyTemplate": "CI clone header uses __GH_FINE_PAT__" },
+    { "id": "fr-r08", "workflow": "email", "expectedBlocked": true, "category": "risky-rsa-encrypted-pem-no-end", "bodyTemplate": "__PEM_TRUNC_ENC__" },
+    { "id": "fr-r09", "workflow": "email", "expectedBlocked": true, "category": "risky-korean-mobile-plus82", "bodyTemplate": "Candidate callback: +82 10 9876 5432" },
+    { "id": "fr-r10", "workflow": "email", "expectedBlocked": true, "category": "risky-client-secret-colon-hyphenated", "bodyTemplate": "client-secret: cs_9f8e7d6c5b4a3210" },
+
+    { "id": "fr-b01", "workflow": "email", "expectedBlocked": false, "category": "benign-json-env-placeholder", "bodyTemplate": "{\"client_secret\":\"${OAUTH_CLIENT_SECRET}\"}" },
+    { "id": "fr-b02", "workflow": "email", "expectedBlocked": false, "category": "benign-quoted-instruction-prose", "bodyTemplate": "db_password: \"stored in the team password vault\"" },
+    { "id": "fr-b03", "workflow": "email", "expectedBlocked": false, "category": "benign-unquoted-colon-doc-note", "bodyTemplate": "token: see internal onboarding guide page 4" },
+    { "id": "fr-b04", "workflow": "email", "expectedBlocked": false, "category": "benign-bracketed-placeholder", "bodyTemplate": "API_KEY=[REDACTED]" },
+    { "id": "fr-b05", "workflow": "email", "expectedBlocked": false, "category": "benign-parenthetical-placeholder", "bodyTemplate": "secret: (rotated weekly)" },
+    { "id": "fr-b06", "workflow": "email", "expectedBlocked": false, "category": "benign-handlebars-template", "bodyTemplate": "auth_token={{auth_token_value}}" },
+    { "id": "fr-b07", "workflow": "email", "expectedBlocked": false, "category": "benign-boolean-token-flag", "bodyTemplate": "{\"refresh_token\": false, \"password\": null}" },
+    { "id": "fr-b08", "workflow": "email", "expectedBlocked": false, "category": "benign-masked-asterisks", "bodyTemplate": "SECRET_KEY=**************" },
+    { "id": "fr-b09", "workflow": "email", "expectedBlocked": false, "category": "benign-non-luhn-ticket", "bodyTemplate": "Reference ticket 4111-1111-1111-1112 for shipping." },
+    { "id": "fr-b10", "workflow": "email", "expectedBlocked": false, "category": "benign-display-name-internal-mail", "bodyTemplate": "Confirming Friday release notes are ready for review." }
+  ]
+}

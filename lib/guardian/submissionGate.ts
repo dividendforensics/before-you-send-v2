@@ -25,16 +25,29 @@ function normalizeCompId(raw: string): string {
     .trim()
     .toLowerCase()
     .replace(/^https?:\/\//, "")
+    .replace(/^www\./, "")
+    .replace(/[?#].*$/, "")
     .replace(/\/+$/, "");
+}
+
+function findRecordSeparatorColon(entry: string): number {
+  let start = 0;
+  const protoMatch = entry.match(/^https?:\/\//i);
+  if (protoMatch) start = protoMatch[0].length;
+  for (let i = start; i < entry.length; i += 1) {
+    if (entry[i] !== ":") continue;
+    // Skip URL port numbers (e.g., https://host:8080/path)
+    const after = entry.slice(i + 1);
+    if (/^\d+(?:\/|$|\?)/.test(after)) continue;
+    return i;
+  }
+  return -1;
 }
 
 function parseExistingIdRecords(raw: string): Array<{ compId: string; project: string; raw: string }> {
   return splitList(raw).map((entry) => {
-    const colon = entry.lastIndexOf(":");
-    const isProtocolColon =
-      colon > 0 &&
-      (entry.slice(colon + 1, colon + 3) === "//" || /^https?$/i.test(entry.slice(0, colon)));
-    if (colon > 0 && !isProtocolColon) {
+    const colon = findRecordSeparatorColon(entry);
+    if (colon > 0) {
       return {
         compId: normalizeCompId(entry.slice(0, colon)),
         project: entry.slice(colon + 1).trim(),
@@ -109,9 +122,46 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
       autoFixable: false,
       fieldPath: "existingSubmissions",
     });
+  } else if (targetCompId && idRecords.length > 0 && existing.length >= maxEntries) {
+    findings.push({
+      id: "sub-dup-unverified",
+      workflow: "submission",
+      ruleId: "SUBMISSION_EXISTING_LIST_UNVERIFIED",
+      severity: "warn",
+      title: `Existing submission list at cap (${existing.length}/${maxEntries}) with other competition IDs`,
+      evidence: `competitionId=${targetCompId} | existing=[${existing.join(", ")}] | existingIds=[${idRecords.map((r) => r.compId).join(", ")}]`,
+      explanation:
+        "No ID match was found for this competition ID, but the existing submission list has already reached maxEntriesPerPerson. Confirm manually that none of those entries belong to this competition.",
+      suggestedFix: "Verify every item in Existing Submissions has its own distinct competition ID before submitting.",
+      autoFixable: false,
+      fieldPath: "existingSubmissions",
+    });
   }
 
-  // 2. Deadline checks
+  // 2. Timestamp validation & deadline checks
+  const checkInvalidTs = (field: string, value: string, severity: "block" | "warn") => {
+    if (!value.trim()) return;
+    if (Number.isNaN(Date.parse(value))) {
+      findings.push({
+        id: `sub-bad-ts-${field}`,
+        workflow: "submission",
+        ruleId: "SUBMISSION_INVALID_TIMESTAMP",
+        severity,
+        title: `Invalid timestamp format in ${field}`,
+        evidence: `${field}="${value}"`,
+        explanation: "An unparseable date disables automated deadline or window verification and cannot safely return CLEAR.",
+        suggestedFix: "Replace with a valid ISO-8601 timestamp including timezone (e.g., 2027-01-16T16:59:00+09:00).",
+        autoFixable: false,
+        fieldPath: field,
+      });
+    }
+  };
+  checkInvalidTs("deadlineIso", input.deadlineIso, "block");
+  checkInvalidTs("nowIso", input.nowIso, "warn");
+  checkInvalidTs("buildWindowStartIso", input.buildWindowStartIso, "warn");
+  checkInvalidTs("freeCreditExpiryIso", input.freeCreditExpiryIso, "warn");
+  checkInvalidTs("judgingEndIso", input.judgingEndIso, "warn");
+
   if (input.deadlineIso.trim()) {
     const dlMs = Date.parse(input.deadlineIso);
     if (Number.isNaN(dlMs) || Number.isNaN(nowMs)) {
@@ -161,26 +211,23 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
     }
   }
 
-  // 3. Pre-kickoff code prohibition (applies when rule is forbidden OR unknown)
-  if (input.preKickoffCodeRule !== "allowed" && input.buildWindowStartIso.trim()) {
-    const startMs = Date.parse(input.buildWindowStartIso);
-    if (!Number.isNaN(startMs) && !Number.isNaN(nowMs) && nowMs < startMs && input.candidateCommitCountBeforeKickoff > 0) {
-      findings.push({
-        id: "sub-pre-kickoff",
-        workflow: "submission",
-        ruleId: "SUBMISSION_PRE_KICKOFF_VIOLATION",
-        severity: "block",
-        title: `Pre-kickoff code activity detected (rule=${input.preKickoffCodeRule})`,
-        evidence: `now=${checkedAt} < buildStart=${input.buildWindowStartIso} | commits=${input.candidateCommitCountBeforeKickoff}`,
-        explanation:
-          input.preKickoffCodeRule === "unknown"
-            ? "Because the official pre-build code rule is still unconfirmed, pre-kickoff commits risk disqualification."
-            : "This competition prohibits writing code or committing before the official build window opens.",
-        suggestedFix: "Wait until the official kickoff timestamp and start cleanly inside the permitted build window.",
-        autoFixable: false,
-        fieldPath: "candidateCommitCountBeforeKickoff",
-      });
-    }
+  // 3. Pre-kickoff code prohibition (applies ALWAYS when rule is forbidden OR unknown and pre-kickoff commits > 0)
+  if (input.preKickoffCodeRule !== "allowed" && input.candidateCommitCountBeforeKickoff > 0) {
+    findings.push({
+      id: "sub-pre-kickoff",
+      workflow: "submission",
+      ruleId: "SUBMISSION_PRE_KICKOFF_VIOLATION",
+      severity: "block",
+      title: `Pre-kickoff code activity detected (rule=${input.preKickoffCodeRule})`,
+      evidence: `now=${checkedAt} | buildStart=${input.buildWindowStartIso || "(unset)"} | commits=${input.candidateCommitCountBeforeKickoff}`,
+      explanation:
+        input.preKickoffCodeRule === "unknown"
+          ? "Because the official pre-build code rule is still unconfirmed, pre-kickoff commits risk disqualification."
+          : "This competition prohibits writing code or committing before the official build window opens.",
+      suggestedFix: "Wait until the official kickoff timestamp or rebuild cleanly using only commits created inside the build window.",
+      autoFixable: false,
+      fieldPath: "candidateCommitCountBeforeKickoff",
+    });
   }
 
   // 4. YouTube angle brackets (< or >) check
@@ -205,39 +252,41 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
     fixedDesc = sanitize(fixedDesc);
   }
 
-  // 5. Required hashtag check
+  // 5. Required hashtag check (exact token boundary so #HackmasFake never satisfies #Hackmas)
   const tag = input.requiredHashtag.trim();
   if (tag) {
-    const lowerDesc = input.youtubeDescription.trim().toLowerCase();
-    const lowerTag = tag.toLowerCase();
-    if (!lowerDesc.includes(lowerTag)) {
+    const trimmedDesc = input.youtubeDescription.trim();
+    const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const exactTagRe = new RegExp(`(?<![A-Za-z0-9_])${escapedTag}(?![A-Za-z0-9_])`, "i");
+    const startTagRe = new RegExp(`^${escapedTag}(?![A-Za-z0-9_])`, "i");
+    if (!exactTagRe.test(trimmedDesc)) {
       findings.push({
         id: "sub-tag-missing",
         workflow: "submission",
         ruleId: "SUBMISSION_MISSING_HASHTAG",
         severity: "block",
         title: `Required hashtag missing: ${tag}`,
-        evidence: `description missing "${tag}"`,
-        explanation: "Automated competition intake scanners check for the required hashtag in the video description.",
+        evidence: `description missing exact token "${tag}"`,
+        explanation: "Automated competition intake scanners check for the exact required hashtag in the video description.",
         suggestedFix: input.hashtagAtStart ? `Place ${tag} at the very start of the description.` : `Add ${tag} to the description.`,
         autoFixable: true,
         fieldPath: "youtubeDescription",
       });
       fixedDesc = input.hashtagAtStart ? `${tag}\n${fixedDesc}` : `${fixedDesc}\n${tag}`;
-    } else if (input.hashtagAtStart && !lowerDesc.startsWith(lowerTag)) {
+    } else if (input.hashtagAtStart && !startTagRe.test(trimmedDesc)) {
       findings.push({
         id: "sub-tag-pos",
         workflow: "submission",
         ruleId: "SUBMISSION_MISSING_HASHTAG",
         severity: "block",
         title: `Required hashtag must be at the start: ${tag}`,
-        evidence: `description starts with "${input.youtubeDescription.trim().slice(0, 32)}"`,
+        evidence: `description starts with "${trimmedDesc.slice(0, 32)}"`,
         explanation: "Rules specify the required hashtag must appear at the beginning of the description.",
         suggestedFix: `Move ${tag} to the very first characters of the description.`,
         autoFixable: true,
         fieldPath: "youtubeDescription",
       });
-      const stripped = fixedDesc.replace(new RegExp(tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "ig"), "").trim();
+      const stripped = fixedDesc.replace(new RegExp(`(?<![A-Za-z0-9_])${escapedTag}(?![A-Za-z0-9_])`, "ig"), "").trim();
       fixedDesc = `${tag}\n${stripped}`;
     }
   }

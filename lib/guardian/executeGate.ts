@@ -2,11 +2,12 @@
 // Always re-evaluates raw payload fresh (never trusts client-supplied report or gateDecision),
 // verifies approval integrity and exact inputSha256 binding, and invokes the side-effect sink ONLY when verified.
 
-import { verifyApproval } from "./approval.ts";
+import { verifyApproval, type VerifyApprovalOptions } from "./approval.ts";
 import { evaluateEmailGate } from "./emailGate.ts";
 import { evaluateShareGate } from "./shareGate.ts";
 import { evaluateSubmissionGate } from "./submissionGate.ts";
 import type {
+  ApprovalErrorCode,
   ApprovalRecord,
   EmailGateInput,
   ExecutionResult,
@@ -33,18 +34,30 @@ export function evaluateFresh(req: GuardedRequest, nowIso?: string): GuardianRep
   return evaluateSubmissionGate(req.payload, nowIso);
 }
 
+export interface ExecuteWithGuardOptions {
+  enforceExpiry?: boolean;
+  nowMs?: number;
+  maxAgeMs?: number;
+  verifyToken?: (report: GuardianReport) => { ok: true } | { ok: false; code: ApprovalErrorCode; message: string };
+}
+
 /**
- * Executes `sink` ONLY if the freshly evaluated report passes strict approval integrity
- * and exact inputSha256 binding. Any tamper, mismatch, or missing acknowledgement aborts BEFORE `sink`.
+ * Executes `sink` ONLY if the freshly evaluated report passes strict approval integrity,
+ * exact inputSha256 binding, optional timestamp expiry, and optional server HMAC token check.
+ * Any tamper, mismatch, expiry, missing token, or missing acknowledgement aborts BEFORE `sink`.
  */
 export function executeWithGuard(
   req: GuardedRequest,
   approval: ApprovalRecord,
   sink: (report: GuardianReport, approved: ApprovalRecord) => string,
   nowIso?: string,
+  options?: ExecuteWithGuardOptions,
 ): ExecuteOutcome {
   const freshReport = evaluateFresh(req, nowIso);
-  const check = verifyApproval(freshReport, approval);
+  const verifyOpts: VerifyApprovalOptions | undefined = options?.enforceExpiry
+    ? { enforceExpiry: true, nowMs: options.nowMs, maxAgeMs: options.maxAgeMs }
+    : undefined;
+  const check = verifyApproval(freshReport, approval, verifyOpts);
   const executionMode = "dry-run-local (no external SMTP/Drive/portal call)" as const;
 
   if (!check.ok) {
@@ -63,6 +76,26 @@ export function executeWithGuard(
         actualInputSha256: freshReport.inputSha256,
       },
     };
+  }
+
+  if (options?.verifyToken) {
+    const tokRes = options.verifyToken(freshReport);
+    if (!tokRes.ok) {
+      return {
+        httpStatus: tokRes.code === "ERR_INPUT_MUTATED" ? 409 : 403,
+        report: freshReport,
+        result: {
+          ok: false,
+          executed: false,
+          executionMode,
+          workflow: req.workflow as GuardianWorkflow,
+          code: tokRes.code,
+          message: tokRes.message,
+          expectedInputSha256: approval.reportInputSha256,
+          actualInputSha256: freshReport.inputSha256,
+        },
+      };
+    }
   }
 
   const actionSummary = sink(freshReport, check.record);

@@ -72,8 +72,21 @@ export function createApproval(report: GuardianReport, options: ApprovalOptions)
   return { ...base, receiptSha256 };
 }
 
+export interface VerifyApprovalOptions {
+  enforceExpiry?: boolean;
+  nowMs?: number;
+  maxAgeMs?: number;
+}
+
+const DEFAULT_APPROVAL_MAX_AGE_MS = 15 * 60 * 1000;
+const MAX_APPROVAL_FUTURE_SKEW_MS = 2 * 60 * 1000;
+
 /** Verifies approval integrity and binding against a freshly evaluated report; rejects any mutation or forgery. */
-export function verifyApproval(report: GuardianReport, approval: ApprovalRecord): VerifyApprovalResult {
+export function verifyApproval(
+  report: GuardianReport,
+  approval: ApprovalRecord,
+  options?: VerifyApprovalOptions,
+): VerifyApprovalResult {
   if (approval.workflow !== report.workflow) {
     return {
       ok: false,
@@ -87,6 +100,15 @@ export function verifyApproval(report: GuardianReport, approval: ApprovalRecord)
       ok: false,
       code: "ERR_APPROVAL_TAMPERED",
       message: "Approval record is missing a valid approvedAt timestamp.",
+    };
+  }
+
+  const approvedMs = Date.parse(approval.approvedAt);
+  if (Number.isNaN(approvedMs)) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: "Approval record approvedAt timestamp is not a valid date.",
     };
   }
 
@@ -106,6 +128,18 @@ export function verifyApproval(report: GuardianReport, approval: ApprovalRecord)
       code: "ERR_APPROVAL_TAMPERED",
       message: "Approval record integrity check failed (receiptSha256 mismatch).",
     };
+  }
+
+  if (options?.enforceExpiry) {
+    const nowMs = options.nowMs ?? Date.now();
+    const maxAgeMs = options.maxAgeMs ?? DEFAULT_APPROVAL_MAX_AGE_MS;
+    if (nowMs - approvedMs > maxAgeMs || approvedMs - nowMs > MAX_APPROVAL_FUTURE_SKEW_MS) {
+      return {
+        ok: false,
+        code: "ERR_APPROVAL_EXPIRED",
+        message: "Approval timestamp expired or is outside the allowed clock skew (15-minute window). Re-approve and try again.",
+      };
+    }
   }
 
   if (!approval.scopeBoundaryAck) {

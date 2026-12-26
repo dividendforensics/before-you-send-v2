@@ -27,6 +27,7 @@ export interface GuardianReport {
   uninspectedNotice: string[];
   checkedAt: string;
   inputSha256: string;
+  checkToken?: string;
   engineMode: "deterministic-offline ($0)";
   scopeNotice: string;
 }
@@ -36,7 +37,9 @@ export type ApprovalErrorCode =
   | "ERR_UNACKNOWLEDGED_BLOCK"
   | "ERR_SCOPE_ACK_REQUIRED"
   | "ERR_APPROVAL_TAMPERED"
-  | "ERR_WORKFLOW_MISMATCH";
+  | "ERR_WORKFLOW_MISMATCH"
+  | "ERR_INVALID_SERVER_TOKEN"
+  | "ERR_APPROVAL_EXPIRED";
 
 export interface ExecutionResult {
   ok: boolean;

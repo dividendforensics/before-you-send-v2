@@ -40,23 +40,23 @@ SEGMENTS = [
     ),
     (
         "02_email_hold",
-        "Watch one click load a risky email draft. It immediately triggers HOLD on a wrong sender domain, a leaked key, a dot env attachment, and an 18 percent versus 14 percent figure contradiction, complete with a line-by-line Before and After diff.",
-        "1 · Email Gate: HOLD + Quote-Locked Fact Contradiction + Diff",
+        "Watch one click load a risky email draft. It immediately triggers HOLD on a wrong sender domain, a leaked key with masked evidence, a dot env attachment, and an 18 percent versus 14 percent figure contradiction, complete with a line-by-line Before and After diff.",
+        "1 · Email Gate: HOLD + Masked Evidence + Quote-Locked Diff",
     ),
     (
         "03_server_gate",
-        "After auto-redacting and approving, the server gate at /api/guardian/execute re-evaluates the raw payload and accepts the valid dry run with HTTP 200. Tamper with a single recipient after approval, and the server immediately blocks execution with HTTP 409 and issues a SHA-256 PNG receipt card.",
-        "2 · Server Gate: HTTP 200 Valid · HTTP 409 Tamper Blocked · PNG Receipt",
+        "After auto-redacting and approving, the server gate at /api/guardian/execute verifies a short-lived HMAC check token and accepts the valid dry run with HTTP 200. Tamper with a single recipient after approval, and the server blocks execution with HTTP 409 and issues a SHA-256 PNG receipt card containing zero raw secret values.",
+        "2 · Server Gate: HMAC Token · HTTP 200 / 409 · Masked PNG Receipt",
     ),
     (
         "04_share_s3",
-        "Next, the Share and Exposure Gate catches public Google Drive folders, sensitive files, ouid link parameters, billing cliffs, and an AWS S3 policy granting Principal star.",
+        "Next, the Share and Exposure Gate parses Google Drive items and files JSON, catches public folders, sensitive files, ouid link parameters, billing cliffs, and an AWS S3 policy granting Principal star.",
         "3 · Share Gate: Drive Permissions + AWS S3 Policy + Billing Cliffs",
     ),
     (
         "05_submission_uid",
-        "In the Submission Gate, even if you rename a contest, matching its official unique ID blocks a duplicate entry, while sanitizing YouTube angle brackets and missing hashtags.",
-        "4 · Submission Gate: Official Unique-ID Deduplication",
+        "In the Submission Gate, normalizing www, query strings, and project colons catches duplicate competition IDs even after renaming, while checking YouTube angle brackets and exact hashtag boundaries.",
+        "4 · Submission Gate: Normalized Unique-ID Deduplication",
     ),
     (
         "06_v1_wrap",
@@ -103,6 +103,25 @@ def wait_until(target_t: float) -> None:
         time.sleep(rem)
 
 
+def gentle_wait(page, target_t: float, step_s: float = 2.0) -> None:
+    """Sleeps until target_t while gently nudging mouse/scroll so VFR .webm keeps recording fresh frames."""
+    tick = 0
+    while True:
+        rem = target_t - time.time()
+        if rem <= 0:
+            break
+        page.wait_for_timeout(int(min(step_s, rem) * 1000))
+        tick += 1
+        x = 640 + (tick % 4) * 32
+        y = 420 + (tick % 3) * 20
+        try:
+            page.mouse.move(x, y)
+            delta = 2 if tick % 2 == 1 else -2
+            page.evaluate(f"window.scrollBy(0, {delta})")
+        except Exception:
+            pass
+
+
 def record_video(durations: list[float]) -> Path:
     rec_dir = TMP_DIR / "pw_video"
     rec_dir.mkdir(parents=True, exist_ok=True)
@@ -123,7 +142,7 @@ def record_video(durations: list[float]) -> Path:
         # Segment 1: Hook hero
         t += durations[0] + 0.4
         page.evaluate("window.scrollTo({top: 0, behavior: 'smooth'})")
-        wait_until(t)
+        gentle_wait(page, t)
 
         # Segment 2: Email preset -> HOLD -> Diff view
         t += durations[1] + 0.4
@@ -131,29 +150,31 @@ def record_video(durations: list[float]) -> Path:
         page.locator('[data-testid="gate-status-email"]').wait_for(state="visible")
         page.wait_for_timeout(900)
         page.locator('[data-testid="gate-status-email"]').scroll_into_view_if_needed()
-        page.wait_for_timeout(int(durations[1] * 350))
+        gentle_wait(page, t - durations[1] * 0.45)
         if page.locator('[data-testid="diff-view"]').count() > 0:
             page.locator('[data-testid="diff-view"]').scroll_into_view_if_needed()
-        wait_until(t)
+        gentle_wait(page, t)
 
-        # Segment 3: Auto-Fix -> Approve -> Server Gate HTTP 200 -> Tamper HTTP 409 -> PNG Receipt
+        # Segment 3: Auto-Fix -> Approve -> text receipt -> HTTP 200 -> PNG receipt -> HTTP 409
         t += durations[2] + 0.5
         page.locator('[data-testid="autofix-email"]').click()
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(500)
         acks = page.locator('[data-testid^="ack-em-"]')
         for i in range(acks.count()):
             acks.nth(i).check()
         page.locator('[data-testid="ack-scope-boundary"]').check()
         page.locator('[data-testid="approve-email"]').click()
         page.locator('[data-testid="receipt-email"]').wait_for(state="visible")
+        page.locator('[data-testid="receipt-email"]').scroll_into_view_if_needed()
+        gentle_wait(page, min(t - 8.0, time.time() + 4.0))
         page.locator('[data-testid="exec-ok-email"]').click()
         page.locator('[data-testid="exec-result-email"]').wait_for(state="visible")
         page.locator('[data-testid="receipt-png-preview"]').scroll_into_view_if_needed()
-        page.wait_for_timeout(2800)
+        gentle_wait(page, min(t - 3.5, time.time() + 5.0))
         page.locator('[data-testid="exec-tamper-email"]').click()
         page.wait_for_timeout(500)
         page.locator('[data-testid="exec-result-email"]').scroll_into_view_if_needed()
-        wait_until(t)
+        gentle_wait(page, t)
 
         # Segment 4: Share Gate (Drive + AWS S3 + billing)
         t += durations[3] + 0.4
@@ -163,7 +184,7 @@ def record_video(durations: list[float]) -> Path:
         page.locator('[data-testid="gate-status-share"]').wait_for(state="visible")
         page.wait_for_timeout(800)
         page.locator('[data-testid="gate-status-share"]').scroll_into_view_if_needed()
-        wait_until(t)
+        gentle_wait(page, t)
 
         # Segment 5: Submission Gate (unique ID duplicate)
         t += durations[4] + 0.4
@@ -173,18 +194,17 @@ def record_video(durations: list[float]) -> Path:
         page.locator('[data-testid="gate-status-submission"]').wait_for(state="visible")
         page.wait_for_timeout(700)
         page.locator('[data-testid="gate-status-submission"]').scroll_into_view_if_needed()
-        wait_until(t)
+        gentle_wait(page, t)
 
-        # Segment 6: v1 Fact-Check tab + wrap
+        # Segment 6: v1 Fact-Check tab + wrap (render claims IMMEDIATELY, hold comfortably with +1.5s tail)
         t += durations[5] + 0.8
         page.evaluate("window.scrollTo({top: 0, behavior: 'smooth'})")
         page.locator('[data-testid="tab-factcheck"]').click()
         page.get_by_role("button", name="Try an example").click()
         page.get_by_role("button", name="Find the claims").click()
-        page.locator(".claim").first.wait_for(state="visible", timeout=10000)
-        page.wait_for_timeout(1200)
+        page.locator(".claim").first.wait_for(state="visible", timeout=15000)
         page.locator(".claim").first.scroll_into_view_if_needed()
-        wait_until(t)
+        gentle_wait(page, t + 1.5)
 
         video = page.video
         context.close()
@@ -272,7 +292,7 @@ def main() -> int:
             "-map",
             "1:a:0",
             "-vf",
-            "scale=1920:1080:flags=lanczos,fps=30,format=yuv420p",
+            "tpad=stop_mode=clone:stop_duration=3,scale=1920:1080:flags=lanczos,fps=30,format=yuv420p",
             "-af",
             "loudnorm=I=-16:TP=-1.5:LRA=11",
             "-c:v",

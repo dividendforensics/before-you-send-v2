@@ -1,7 +1,7 @@
 // Deterministic Share / Google Drive Exposure, AWS S3/IAM Policy, Generic ACL & Billing Cliff Gate ($0 offline engine).
 
 import { canonicalStringify, sha256Hex } from "./sha256.ts";
-import { detectSensitiveItems, redactSensitiveText, stripOuidParams } from "./secrets.ts";
+import { detectSensitiveItems, maskSensitiveEvidence, redactSensitiveText, stripOuidParams } from "./secrets.ts";
 import { SCOPE_BOUNDARY_NOTICE, type Finding, type GateDecision, type GuardianReport, type ShareGateInput } from "./types.ts";
 
 const SENSITIVE_NAME_PATTERN =
@@ -48,9 +48,11 @@ function extractDriveItems(raw: string): DriveItem[] | null {
       ? parsed
       : parsed && typeof parsed === "object" && Array.isArray((parsed as { items?: unknown[] }).items)
         ? (parsed as { items: unknown[] }).items
-        : parsed && typeof parsed === "object"
-          ? [parsed]
-          : [];
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { files?: unknown[] }).files)
+          ? (parsed as { files: unknown[] }).files
+          : parsed && typeof parsed === "object"
+            ? [parsed]
+            : [];
     const items: DriveItem[] = [];
     for (const entry of arr) {
       if (!entry || typeof entry !== "object") continue;
@@ -70,9 +72,11 @@ function extractDriveItems(raw: string): DriveItem[] | null {
   }
 }
 
-function scanGenericAclAndAwsPolicies(raw: string, allowlist: Set<string>, findings: Finding[]) {
+function scanGenericAclAndAwsPolicies(raw: string, allowlist: Set<string>, findings: Finding[]): boolean {
+  let recognized = false;
   const s3PubBlockFalse = /"?(?:BlockPublicAcls|IgnorePublicAcls|BlockPublicPolicy|RestrictPublicBuckets|public_access_block)"?\s*[:=]\s*false/i.exec(raw);
   if (s3PubBlockFalse) {
+    recognized = true;
     findings.push({
       id: "sh-s3-block-false",
       workflow: "share",
@@ -89,12 +93,12 @@ function scanGenericAclAndAwsPolicies(raw: string, allowlist: Set<string>, findi
 
   // Try JSON AST inspection for AWS IAM / S3 statements & generic ACL objects
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return;
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return recognized;
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    return;
+    return recognized;
   }
 
   let aclSeq = 0;
@@ -112,7 +116,21 @@ function scanGenericAclAndAwsPolicies(raw: string, allowlist: Set<string>, findi
     const obj = node as Record<string, unknown>;
 
     // AWS S3 / IAM Policy Statement checks
+    if (
+      "Statement" in obj ||
+      "BlockPublicAcls" in obj ||
+      "IgnorePublicAcls" in obj ||
+      "BlockPublicPolicy" in obj ||
+      "RestrictPublicBuckets" in obj ||
+      "isPublic" in obj ||
+      "visibility" in obj ||
+      "publicAccess" in obj ||
+      "permissions" in obj
+    ) {
+      recognized = true;
+    }
     const effect = typeof obj.Effect === "string" ? obj.Effect : "";
+    if (effect) recognized = true;
     if (effect.toLowerCase() === "allow") {
       const principal = obj.Principal;
       const isWildcardPrincipal =
@@ -219,6 +237,7 @@ function scanGenericAclAndAwsPolicies(raw: string, allowlist: Set<string>, findi
   };
 
   walk(parsed);
+  return recognized;
 }
 
 export function evaluateShareGate(input: ShareGateInput, nowIso?: string): GuardianReport {
@@ -311,7 +330,7 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
   }
 
   // 2. AWS S3 public policy, IAM wildcard admin, and generic JSON ACL checks
-  scanGenericAclAndAwsPolicies(input.rawPayload, allowlist, findings);
+  const recognizedPolicyOrAcl = scanGenericAclAndAwsPolicies(input.rawPayload, allowlist, findings);
 
   // 3. ouid query param stripping
   const ouidRes = stripOuidParams(fixedText);
@@ -344,7 +363,7 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
       ruleId: hit.kind === "strategy" ? "SHARE_CONFIDENTIAL_MARKER" : "SHARE_SECRET_OR_ENV",
       severity: "block",
       title: hit.label,
-      evidence: hit.match,
+      evidence: hit.kind === "secret" || hit.kind === "pii" ? maskSensitiveEvidence(hit) : hit.match,
       explanation:
         hit.kind === "strategy"
           ? "Unreleased strategy or confidential marker detected inside content prepared for sharing."
@@ -418,7 +437,35 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
     }
   }
 
-  // 6. Optional credit expiry vs judging end check
+  // 6. Optional credit expiry vs judging end check (validate timestamps too)
+  if (input.creditExpiryIso.trim() && Number.isNaN(Date.parse(input.creditExpiryIso))) {
+    findings.push({
+      id: "sh-bad-credit-ts",
+      workflow: "share",
+      ruleId: "SHARE_INVALID_TIMESTAMP",
+      severity: "warn",
+      title: "Invalid credit expiry timestamp format",
+      evidence: `creditExpiryIso="${input.creditExpiryIso}"`,
+      explanation: "Could not parse creditExpiryIso, so credit-expiry conflict verification was skipped.",
+      suggestedFix: "Use a valid ISO-8601 timestamp (e.g., 2026-12-31T23:59:00Z).",
+      autoFixable: false,
+      fieldPath: "creditExpiryIso",
+    });
+  }
+  if (input.judgingEndIso.trim() && Number.isNaN(Date.parse(input.judgingEndIso))) {
+    findings.push({
+      id: "sh-bad-judging-ts",
+      workflow: "share",
+      ruleId: "SHARE_INVALID_TIMESTAMP",
+      severity: "warn",
+      title: "Invalid judging end timestamp format",
+      evidence: `judgingEndIso="${input.judgingEndIso}"`,
+      explanation: "Could not parse judgingEndIso, so credit-expiry conflict verification was skipped.",
+      suggestedFix: "Use a valid ISO-8601 timestamp (e.g., 2027-01-07T23:59:00Z).",
+      autoFixable: false,
+      fieldPath: "judgingEndIso",
+    });
+  }
   if (input.creditExpiryIso.trim() && input.judgingEndIso.trim()) {
     const exp = Date.parse(input.creditExpiryIso);
     const end = Date.parse(input.judgingEndIso);
@@ -436,6 +483,23 @@ export function evaluateShareGate(input: ShareGateInput, nowIso?: string): Guard
         fieldPath: "creditExpiryIso",
       });
     }
+  }
+
+  // 7. Unrecognized non-empty payload must not give false CLEAR reassurance
+  const isHttpUrl = /https?:\/\/\S+/i.test(input.rawPayload);
+  if (input.rawPayload.trim().length > 0 && findings.length === 0 && !driveItems && !recognizedPolicyOrAcl && !isHttpUrl) {
+    findings.push({
+      id: "sh-unrecognized-format",
+      workflow: "share",
+      ruleId: "SHARE_UNRECOGNIZED_FORMAT",
+      severity: "warn",
+      title: "Unrecognized share/permission format — manual review required",
+      evidence: `unrecognized payload (${input.rawPayload.trim().length} chars)`,
+      explanation: "The input did not match Google Drive permissions JSON, AWS S3/IAM JSON, generic ACL JSON, or a share URL, so permission exposure could not be verified automatically.",
+      suggestedFix: "Paste structured Drive permissions JSON ({items:[...]} or {files:[...]}), an AWS policy JSON, or review permissions directly.",
+      autoFixable: false,
+      fieldPath: "rawPayload",
+    });
   }
 
   return {

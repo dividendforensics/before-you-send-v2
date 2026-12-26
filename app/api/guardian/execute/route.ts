@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { executeWithGuard } from "@/lib/guardian/index.ts";
+import { verifyServerCheckToken } from "@/lib/guardian/serverToken.ts";
 
 const EmailSchema = z.object({
   senderEmail: z.string().max(320),
@@ -55,9 +56,9 @@ const ApprovalSchema = z.object({
 
 // Intentionally ignores any client-supplied `report` or `gateDecision` fields.
 const ExecuteSchema = z.discriminatedUnion("workflow", [
-  z.object({ workflow: z.literal("email"), payload: EmailSchema, approval: ApprovalSchema }),
-  z.object({ workflow: z.literal("share"), payload: ShareSchema, approval: ApprovalSchema }),
-  z.object({ workflow: z.literal("submission"), payload: SubmissionSchema, approval: ApprovalSchema }),
+  z.object({ workflow: z.literal("email"), payload: EmailSchema, approval: ApprovalSchema, checkToken: z.string().max(1024).optional() }),
+  z.object({ workflow: z.literal("share"), payload: ShareSchema, approval: ApprovalSchema, checkToken: z.string().max(1024).optional() }),
+  z.object({ workflow: z.literal("submission"), payload: SubmissionSchema, approval: ApprovalSchema, checkToken: z.string().max(1024).optional() }),
 ]);
 
 export async function POST(req: NextRequest) {
@@ -83,9 +84,18 @@ export async function POST(req: NextRequest) {
         ? { workflow: "share" as const, payload: parsed.data.payload }
         : { workflow: "submission" as const, payload: parsed.data.payload };
 
-  const outcome = executeWithGuard(reqObj, parsed.data.approval, (report, record) => {
-    return `Dry-run accepted ${report.workflow.toUpperCase()} (${report.gateDecision}) input=${report.inputSha256.slice(0, 12)} receipt=${record.receiptSha256.slice(0, 12)}`;
-  });
+  const outcome = executeWithGuard(
+    reqObj,
+    parsed.data.approval,
+    (report, record) => {
+      return `Dry-run accepted ${report.workflow.toUpperCase()} (${report.gateDecision}) input=${report.inputSha256.slice(0, 12)} receipt=${record.receiptSha256.slice(0, 12)}`;
+    },
+    undefined,
+    {
+      enforceExpiry: true,
+      verifyToken: (report) => verifyServerCheckToken(parsed.data.checkToken, reqObj.workflow, report.inputSha256),
+    },
+  );
 
   return NextResponse.json(outcome.result, { status: outcome.httpStatus });
 }

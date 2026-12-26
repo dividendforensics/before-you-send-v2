@@ -243,11 +243,14 @@ export default function GuardianWorkspace() {
       let nextDesc = sanitize(submission.youtubeDescription);
       const tag = submission.requiredHashtag.trim();
       if (tag) {
-        const lower = nextDesc.trim().toLowerCase();
-        if (!lower.includes(tag.toLowerCase())) {
+        const trimmed = nextDesc.trim();
+        const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const exactRe = new RegExp(`(?<![A-Za-z0-9_])${escapedTag}(?![A-Za-z0-9_])`, "i");
+        const startRe = new RegExp(`^${escapedTag}(?![A-Za-z0-9_])`, "i");
+        if (!exactRe.test(trimmed)) {
           nextDesc = submission.hashtagAtStart ? `${tag}\n${nextDesc}` : `${nextDesc}\n${tag}`;
-        } else if (submission.hashtagAtStart && !lower.startsWith(tag.toLowerCase())) {
-          const stripped = nextDesc.replace(new RegExp(tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "ig"), "").trim();
+        } else if (submission.hashtagAtStart && !startRe.test(trimmed)) {
+          const stripped = nextDesc.replace(new RegExp(`(?<![A-Za-z0-9_])${escapedTag}(?![A-Za-z0-9_])`, "ig"), "").trim();
           nextDesc = `${tag}\n${stripped}`;
         }
       }
@@ -377,7 +380,12 @@ export default function GuardianWorkspace() {
       const res = await fetch("/api/guardian/execute", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workflow: wf, payload, approval: app }),
+        body: JSON.stringify({
+          workflow: wf,
+          payload,
+          approval: app,
+          checkToken: reports[wf]?.checkToken,
+        }),
       });
       const body = (await res.json()) as ExecutionResult;
       setExecResults((prev) => ({ ...prev, [wf]: { status: res.status, body } }));

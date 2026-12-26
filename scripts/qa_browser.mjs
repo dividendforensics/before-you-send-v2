@@ -129,6 +129,13 @@ try {
   await dPage.locator('[data-testid="receipt-email"]').waitFor({ state: "visible" });
   check(await dPage.locator('[data-testid="receipt-png-preview"]').isVisible(), "PNG receipt card preview missing");
 
+  // Zero raw secret leak check in DOM receipt & localStorage
+  const synthKeyCheck = ["sk", "demo", "notreal00112233445566"].join("-");
+  const receiptDomText = await dPage.locator('[data-testid="receipt-email"]').innerText();
+  const storedRaw = await dPage.evaluate(() => window.localStorage.getItem("bys_v2_state_v1") || "");
+  check(!receiptDomText.includes(synthKeyCheck), "Raw secret leaked in rendered DOM receipt!");
+  check(!storedRaw.includes(synthKeyCheck), "Raw secret leaked in localStorage!");
+
   // Server execution gate proof inside real UI (valid dry-run HTTP 200, tampered HTTP 409)
   await dPage.locator('[data-testid="exec-ok-email"]').click();
   await dPage.locator('[data-testid="exec-result-email"]').waitFor({ state: "visible" });
@@ -144,7 +151,31 @@ try {
   await dPage.locator('[data-testid="receipt-email"]').scrollIntoViewIfNeeded();
   await dPage.screenshot({ path: `${shotDir}\\02-server-gate-tamper-409-and-receipt-card.png`, fullPage: false });
 
-  // Direct HTTP attack check against /api/guardian/execute (attachment tamper + forged report + forged receiptSha256)
+  // Test approving email WITHOUT auto-redact -> zero raw secret in findings, receipt DOM, or localStorage
+  await Promise.all([
+    dPage.waitForResponse((res) => res.url().includes("/api/guardian") && res.request().method() === "POST" && res.status() === 200),
+    dPage.locator('[data-testid="load-preset-email"]').click(),
+  ]);
+  await dPage.locator('[data-testid="finding-EMAIL_SECRET_OR_PII"]').first().waitFor({ state: "visible" });
+  await dPage.waitForTimeout(150);
+  const unredactedAcks = dPage.locator('[data-testid^="ack-em-"]');
+  const unredactedAckCount = await unredactedAcks.count();
+  for (let i = 0; i < unredactedAckCount; i += 1) await unredactedAcks.nth(i).check();
+  await dPage.locator('[data-testid="ack-scope-boundary"]').check();
+  await dPage.locator('[data-testid="approve-email"]').click();
+  await dPage.locator('[data-testid="receipt-email"]').waitFor({ state: "visible" });
+  const findingsTextNoRedact = await dPage.locator('[data-testid="gate-status-email"] .findings-list').innerText();
+  const receiptTextNoRedact = await dPage.locator('[data-testid="receipt-email"]').innerText();
+  const storageNoRedact = await dPage.evaluate(() => window.localStorage.getItem("bys_v2_state_v1") || "");
+  check(!findingsTextNoRedact.includes(synthKeyCheck), "Unredacted email findings leaked raw sk key!");
+  check(!receiptTextNoRedact.includes(synthKeyCheck), "Unredacted email receipt DOM leaked raw sk key!");
+  check(!storageNoRedact.includes(synthKeyCheck), "Unredacted email receipt leaked raw sk key into localStorage!");
+  console.log("ZERO_RAW_SECRET_IN_FINDINGS_RECEIPT_AND_STORAGE=PASS");
+
+  // Reset history so reload check keeps exact count of 2 (unredacted email + submission)
+  await dPage.locator('[data-testid="clear-history"]').click();
+
+  // Direct HTTP attack #1: forged receiptSha256
   expectStatus = 403;
   const directExec = await dPage.evaluate(async () => {
     const baseEmail = {
@@ -183,6 +214,50 @@ try {
   expectStatus = null;
   console.log(`DIRECT_HTTP_EXEC_ATTACK status=${directExec.status} executed=${directExec.body.executed} code=${directExec.body.code}`);
   check(directExec.status === 403 && directExec.body.executed === false && directExec.body.code === "ERR_APPROVAL_TAMPERED", "Direct HTTP forged approval attack was not blocked!");
+
+  // Direct HTTP attack #2: self-computed valid receiptSha256 but MISSING server HMAC checkToken
+  expectStatus = 403;
+  const noTokExec = await dPage.evaluate(async () => {
+    const baseEmail = {
+      senderEmail: "dev@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "team@northwind.example",
+      subject: "Report",
+      body: "Clean summary.",
+      attachments: "summary.pdf",
+      sourceFacts: "",
+      spendApproved: false,
+    };
+    const r = await fetch("/api/guardian", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ workflow: "email", payload: baseEmail }) });
+    const rep = await r.json();
+    const approvedAt = new Date().toISOString();
+    const base = {
+      acknowledgedFindingIds: [],
+      appliedAutoFix: false,
+      approvedAt,
+      reportInputSha256: rep.inputSha256,
+      reviewerNote: "",
+      scopeBoundaryAck: true,
+      workflow: "email",
+    };
+    // Canonical stringify matches sorted keys
+    const canon = JSON.stringify(base);
+    const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canon));
+    const receiptSha256 = [...new Uint8Array(hashBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const res = await fetch("/api/guardian/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        workflow: "email",
+        payload: baseEmail,
+        approval: { ...base, receiptSha256 },
+      }),
+    });
+    return { status: res.status, body: await res.json() };
+  });
+  expectStatus = null;
+  console.log(`DIRECT_HTTP_MISSING_HMAC_TOKEN status=${noTokExec.status} executed=${noTokExec.body.executed} code=${noTokExec.body.code}`);
+  check(noTokExec.status === 403 && noTokExec.body.executed === false && noTokExec.body.code === "ERR_INVALID_SERVER_TOKEN", "Missing HMAC checkToken was not blocked!");
 
   // Mutate 1 field after approval -> approval MUST be revoked!
   await dPage.locator("#em-recipients").fill("tampered@external-partner.test");
@@ -225,7 +300,7 @@ try {
   await dPage.reload({ waitUntil: "networkidle" });
   const histAfterReload = await dPage.locator('[data-testid="history-panel"]').innerText();
   console.log(`RELOAD_HISTORY_HEADER=${histAfterReload.split("\n")[0]}`);
-  check(histAfterReload.includes("Saved Local Audit Receipts (2)"), "Saved receipts did not survive full page.reload()!");
+  check(histAfterReload.includes("Saved Local Audit Receipts (1)"), "Saved receipts did not survive full page.reload()!");
 
   // Clear history and reload again to confirm deletion
   await dPage.locator('[data-testid="clear-history"]').click();
@@ -234,7 +309,7 @@ try {
   check(histAfterClear.includes("Saved Local Audit Receipts (0)"), "History did not stay empty after clear + reload!");
 
   console.log(`DESKTOP_ERRORS unexpectedConsole=${consoleErrors.length} expectedSecurityDenies=${expectedSecurityConsoleLogs.length} page=${pageErrors.length}`);
-  check(expectedSecurityConsoleLogs.length === 2, `Expected 2 server deny logs (409,403), got ${expectedSecurityConsoleLogs.length}`);
+  check(expectedSecurityConsoleLogs.length === 3, `Expected 3 server deny logs (409,403,403), got ${expectedSecurityConsoleLogs.length}`);
   check(consoleErrors.length === 0, `Desktop unexpected console errors: ${consoleErrors.join(" | ")}`);
   check(pageErrors.length === 0, `Desktop page errors: ${pageErrors.join(" | ")}`);
   await dCtx.close();

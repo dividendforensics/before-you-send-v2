@@ -5,6 +5,7 @@ import {
   evaluateShareGate,
   evaluateSubmissionGate,
 } from "@/lib/guardian/index.ts";
+import { issueServerCheckToken } from "@/lib/guardian/serverToken.ts";
 
 const EmailSchema = z.object({
   senderEmail: z.string().max(320),
@@ -76,7 +77,8 @@ export async function POST(req: NextRequest) {
         : workflow === "share"
           ? evaluateShareGate(payload)
           : evaluateSubmissionGate(payload);
-    return NextResponse.json(report, { status: 200 });
+    const checkToken = issueServerCheckToken(workflow, report.inputSha256);
+    return NextResponse.json({ ...report, checkToken }, { status: 200 });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Evaluation error";
     return NextResponse.json({ error: msg }, { status: 500 });

@@ -7,7 +7,7 @@ function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-/** Renders a crisp 1200x640 PNG data URL summarizing an approved audit receipt. */
+/** Renders a crisp 1200x670 PNG data URL summarizing an approved audit receipt (no raw secret evidence). */
 export function renderGuardianReceiptPng(report: GuardianReport, record: ApprovalRecord): string {
   if (typeof document === "undefined") return "";
   const canvas = document.createElement("canvas");
