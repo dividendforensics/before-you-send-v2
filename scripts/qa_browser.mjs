@@ -243,6 +243,7 @@ try {
       acknowledgedFindingIds: [],
       appliedAutoFix: false,
       approvedAt,
+      gateDecision: rep.gateDecision,
       reportInputSha256: rep.inputSha256,
       reviewerNote: "",
       scopeBoundaryAck: true,
@@ -309,6 +310,81 @@ try {
   );
   console.log(`LIVE_RATE_LIMIT multiIp250_400=${multiIpOk}/400 singleIp301=${singleIpLastStatus} retryAfter=${singleIpRetryAfter}`);
 
+  // Live HTTP deadline guards: missing deadlineIso -> REVIEW, backdated nowIso on closed deadline -> HOLD
+  const dlCleanBase = {
+    competitionName: "Deadline Guard Test",
+    competitionId: "deadline-guard-test-2027",
+    existingSubmissions: "",
+    existingSubmissionIds: "",
+    maxEntriesPerPerson: 1,
+    nowIso: "",
+    buildWindowStartIso: "2026-12-01T00:00:00Z",
+    deadlineIso: "2027-06-15T16:59:00+09:00",
+    preKickoffCodeRule: "allowed",
+    candidateCommitCountBeforeKickoff: 0,
+    youtubeTitle: "Clean Demo",
+    youtubeDescription: "#GuardTest ok",
+    requiredHashtag: "#GuardTest",
+    hashtagAtStart: true,
+    videoDurationSec: 90,
+    maxVideoSec: 180,
+    freeCreditExpiryIso: "",
+    judgingEndIso: "",
+    hasLicense: true,
+  };
+  const missingDlRes = await fetch(`${URL}/api/guardian`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-forwarded-for": "10.30.0.1" },
+    body: JSON.stringify({ workflow: "submission", payload: { ...dlCleanBase, deadlineIso: "" } }),
+  });
+  const missingDlBody = await missingDlRes.json();
+  check(
+    missingDlRes.status === 200 &&
+      missingDlBody.gateDecision === "REVIEW" &&
+      missingDlBody.findings.some((f) => f.ruleId === "SUBMISSION_MISSING_DEADLINE"),
+    `Expected missing deadlineIso -> REVIEW, got status=${missingDlRes.status} decision=${missingDlBody.gateDecision}`,
+  );
+  const backdateRes = await fetch(`${URL}/api/guardian`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-forwarded-for": "10.30.0.2" },
+    body: JSON.stringify({
+      workflow: "submission",
+      payload: { ...dlCleanBase, deadlineIso: "2025-01-01T00:00:00Z", nowIso: "2020-01-01T00:00:00Z" },
+    }),
+  });
+  const backdateBody = await backdateRes.json();
+  check(
+    backdateRes.status === 200 &&
+      backdateBody.gateDecision === "HOLD" &&
+      backdateBody.findings.some((f) => f.ruleId === "SUBMISSION_DEADLINE_PASSED") &&
+      backdateBody.findings.some((f) => f.ruleId === "SUBMISSION_CLOCK_BACKDATED"),
+    `Expected backdated closed deadline -> HOLD, got status=${backdateRes.status} decision=${backdateBody.gateDecision}`,
+  );
+  console.log("LIVE_DEADLINE_GUARDS=PASS");
+
+  // Live R6 HTTP guards: > 128 KiB streaming body cap (413) + Cache-Control: no-store on both routes
+  const bigBody = JSON.stringify({ workflow: "email", payload: { senderEmail: "", expectedOrgDomain: "", recipients: "", subject: "", body: "x".repeat(135 * 1024), attachments: "", sourceFacts: "", spendApproved: false } });
+  const r413Guardian = await fetch(`${URL}/api/guardian`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-forwarded-for": "10.31.0.1" },
+    body: bigBody,
+  });
+  const r413Exec = await fetch(`${URL}/api/guardian/execute`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-forwarded-for": "10.31.0.2" },
+    body: bigBody,
+  });
+  const r200Cc = missingDlRes.headers.get("cache-control") || "";
+  check(
+    r413Guardian.status === 413 &&
+      (r413Guardian.headers.get("cache-control") || "").includes("no-store") &&
+      r413Exec.status === 413 &&
+      (r413Exec.headers.get("cache-control") || "").includes("no-store") &&
+      r200Cc.includes("no-store"),
+    `Expected HTTP 413 + no-store on both routes, got g=${r413Guardian.status}/${r413Guardian.headers.get("cache-control")} e=${r413Exec.status}/${r413Exec.headers.get("cache-control")} ok=${r200Cc}`,
+  );
+  console.log("LIVE_R6_HTTP_GUARDS=PASS");
+
   // Mutate 1 field after approval -> approval MUST be revoked!
   await dPage.locator("#em-recipients").fill("tampered@external-partner.test");
   await dPage.locator('[data-testid="approval-revoked"]').waitFor({ state: "visible" });
@@ -322,11 +398,22 @@ try {
   check((await dPage.locator('[data-testid="finding-SHARE_S3_PUBLIC_POLICY"]').count()) >= 1, "Share AWS S3 public policy finding missing");
   await dPage.screenshot({ path: join(shotDir, "03-share-drive-s3-billing-gate.png"), fullPage: true });
 
-  // 3) Submission tab preset -> HOLD (duplicate unique ID) -> approve -> reload persistence test
+  // 3) Submission tab preset -> HOLD (duplicate unique ID) -> verify synthetic example -> approve -> reload persistence test
   await dPage.locator('[data-testid="tab-submission"]').click();
   await dPage.locator('[data-testid="load-preset-submission"]').click();
   await dPage.locator('[data-testid="gate-status-submission"]').waitFor({ state: "visible" });
   check(await dPage.locator('[data-testid="finding-SUBMISSION_DUPLICATE_ENTRY"]').isVisible(), "Submission duplicate ID finding missing");
+  const subCombined = await dPage.evaluate(() => {
+    const panel = document.querySelector('[role="tabpanel"]');
+    const vals = [...(panel?.querySelectorAll("input, textarea") || [])].map((el) => `${el.value || ""}\n${el.getAttribute("placeholder") || ""}`).join("\n");
+    const gate = document.querySelector('[data-testid="gate-status-submission"]')?.innerText || "";
+    return `${vals}\n${gate}`;
+  });
+  check(subCombined.includes("City Data Jam (sample)") && subCombined.includes("Street Map Helper"), "Submission preset missing synthetic names!");
+  check(!subCombined.includes("AWS Amplify Your Ideas") && !subCombined.includes("Before You Send"), "Submission preset leaked real contest/app names!");
+  const subShotPath = join(shotDir, "03b-submission-preset-synthetic.png");
+  await dPage.screenshot({ path: subShotPath, fullPage: true });
+  console.log(`SUBMISSION_PRESET_SYNTHETIC_CHECK=PASS shot=${subShotPath}`);
   await dPage.locator('[data-testid="autofix-submission"]').click();
   await dPage.waitForTimeout(250);
   const subAcks = dPage.locator('[data-testid^="ack-sub-"]');
@@ -378,7 +465,14 @@ try {
 
   const mGeom = await mPage.evaluate(() => {
     const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth + 1;
-    const minBtnH = Math.min(...[...document.querySelectorAll('[role="tab"], [data-testid^="run-check-"], [data-testid^="load-preset-"]')].map((el) => el.getBoundingClientRect().height));
+    const minBtnH = Math.min(
+      ...[...document.querySelectorAll('button, a.link, select, label.toggle, details > summary')]
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        })
+        .map((el) => el.getBoundingClientRect().height),
+    );
     return { overflow, minBtnH: Math.round(minBtnH) };
   });
   console.log(`MOBILE_GEOM overflow=${mGeom.overflow} minBtnH=${mGeom.minBtnH} console=${mConsole.length} page=${mPageErr.length}`);
@@ -387,6 +481,19 @@ try {
   check(mConsole.length === 0, `Mobile console errors: ${mConsole.join(" | ")}`);
   check(mPageErr.length === 0, `Mobile page errors: ${mPageErr.join(" | ")}`);
   await mCtx.close();
+
+  // --- Tiny Mobile 320x660 + Keyboard Tab focus ---
+  const tCtx = await browser.newContext({ viewport: { width: 320, height: 660 } });
+  const tPage = await tCtx.newPage();
+  await tPage.goto(URL, { waitUntil: "networkidle" });
+  const tinyOverflow = await tPage.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+  await tPage.keyboard.press("Tab");
+  await tPage.keyboard.press("Tab");
+  const focusedTag = await tPage.evaluate(() => document.activeElement?.tagName || "");
+  check(!tinyOverflow, "Tiny mobile 320px horizontal overflow detected");
+  check(["BUTTON", "INPUT", "TEXTAREA", "SELECT", "A"].includes(focusedTag), `Expected focusable control after Tab, got ${focusedTag}`);
+  console.log(`A11Y_AND_320PX overflow=${tinyOverflow} focused=${focusedTag}`);
+  await tCtx.close();
 } finally {
   if (browser) await browser.close();
   if (server.pid) {

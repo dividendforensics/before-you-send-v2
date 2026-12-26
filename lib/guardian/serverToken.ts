@@ -8,12 +8,19 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { ApprovalErrorCode, GuardianWorkflow } from "./types.ts";
 
 const DEFAULT_TTL_MS = 15 * 60 * 1000;
+const MAX_TTL_MS = 60 * 60 * 1000;
 const MAX_FUTURE_SKEW_MS = 2 * 60 * 1000;
 const MIN_ENV_SECRET_LEN = 32;
 const DOMAIN_PREFIX = "bys-v2:check-token:v1:";
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
-const MAX_USED_JTI = 10_000;
+const DEFAULT_MAX_USED_JTI = 10_000;
+
+function maxUsedJti(): number {
+  const n = Number(process.env.GUARDIAN_MAX_USED_JTI);
+  if (!Number.isFinite(n) || n < 1) return DEFAULT_MAX_USED_JTI;
+  return Math.min(100_000, Math.floor(n));
+}
 
 interface TokenPayload {
   w: GuardianWorkflow;
@@ -43,14 +50,15 @@ function getUsedJtiMap(): Map<string, number> {
   return g.__bysGuardianUsedJti;
 }
 
+/** Removes ONLY expired jti records; never evicts unexpired consumed tokens. */
 function pruneUsedJti(map: Map<string, number>, nowMs: number) {
   for (const [jti, exp] of map.entries()) {
     if (exp <= nowMs) map.delete(jti);
   }
-  if (map.size > MAX_USED_JTI) {
-    const oldestKeys = [...map.keys()].slice(0, map.size - MAX_USED_JTI);
-    for (const k of oldestKeys) map.delete(k);
-  }
+}
+
+export function _resetUsedJtiForTests(): void {
+  getUsedJtiMap().clear();
 }
 
 function getServerSecret(): string {
@@ -94,6 +102,9 @@ export function issueServerCheckToken(
   nowMs: number = Date.now(),
   ttlMs: number = DEFAULT_TTL_MS,
 ): string {
+  if (!Number.isFinite(nowMs) || !Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) {
+    throw new RangeError("Invalid server checkToken timestamp or TTL.");
+  }
   const payload: TokenPayload = {
     w: workflow,
     h: inputSha256,
@@ -117,6 +128,7 @@ export type ServerTokenVerifyResult =
         | "ERR_INPUT_MUTATED"
         | "ERR_WORKFLOW_MISMATCH"
         | "ERR_TOKEN_REPLAYED"
+        | "ERR_TOKEN_STORE_SATURATED"
       >;
       message: string;
     };
@@ -186,7 +198,13 @@ export function verifyServerCheckToken(
     };
   }
 
-  if (nowMs > parsed.exp || parsed.iat > nowMs + MAX_FUTURE_SKEW_MS) {
+  if (
+    !Number.isFinite(nowMs) ||
+    parsed.exp <= parsed.iat ||
+    parsed.exp - parsed.iat > MAX_TTL_MS ||
+    nowMs >= parsed.exp ||
+    parsed.iat > nowMs + MAX_FUTURE_SKEW_MS
+  ) {
     return {
       ok: false,
       code: "ERR_APPROVAL_EXPIRED",
@@ -228,7 +246,14 @@ export function consumeServerCheckToken(
     return {
       ok: false,
       code: "ERR_TOKEN_REPLAYED",
-      message: "Server checkToken has already been consumed. Re-run the safety check to issue a fresh single-use token.",
+      message: "Server checkToken has already been consumed. Re-run the safety check to issue a fresh single-use token (per server instance).",
+    };
+  }
+  if (used.size >= maxUsedJti()) {
+    return {
+      ok: false,
+      code: "ERR_TOKEN_STORE_SATURATED",
+      message: "Per-instance token replay store is at capacity; retry shortly after active tokens expire.",
     };
   }
   used.set(res.payload.jti, res.payload.exp);

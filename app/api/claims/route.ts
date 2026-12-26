@@ -75,7 +75,7 @@ export async function POST(req: Request) {
       );
       const result: SplitResult = { claims, uncheckable: output.uncheckable.slice(0, 10), mode: "ai", calls: { split: 1 } };
       log("ai", 1);
-      return Response.json(result);
+      return Response.json(result, { headers: { "Cache-Control": "no-store" } });
     } catch (err) {
       console.error("claims: model call failed, using offline splitter", err);
     }
@@ -88,5 +88,5 @@ export async function POST(req: Request) {
     calls: { split },
   };
   log("offline", split);
-  return Response.json(result);
+  return Response.json(result, { headers: { "Cache-Control": "no-store" } });
 }

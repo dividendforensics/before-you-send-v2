@@ -104,7 +104,7 @@ async function safeReadJson(res: Response): Promise<Record<string, unknown> | nu
 function decisionLabel(decision: GuardianReport["gateDecision"]): string {
   if (decision === "HOLD") return "HOLD — Blocking risk detected";
   if (decision === "REVIEW") return "REVIEW — Warnings to inspect";
-  return "CLEAR — No rule triggers found";
+  return "CLEAR — No issues detected in supplied data (common formats only; not guaranteed safe)";
 }
 
 function copyToClipboard(text: string, onDone: (msg: string) => void) {
@@ -133,6 +133,7 @@ export default function GuardianWorkspace() {
   const [scopeAck, setScopeAck] = useState<Partial<Record<GuardianWorkflow, boolean>>>({});
   const [reviewerNotes, setReviewerNotes] = useState<Partial<Record<GuardianWorkflow, string>>>({});
   const [busy, setBusy] = useState(false);
+  const [execBusy, setExecBusy] = useState(false);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const [savedState, setSavedState] = useState<PersistedGuardianState>(emptyPersistedGuardianState);
@@ -225,6 +226,7 @@ export default function GuardianWorkspace() {
     try {
       const res = await fetch("/api/guardian", {
         method: "POST",
+        cache: "no-store",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workflow: wf, payload }),
       });
@@ -377,7 +379,7 @@ export default function GuardianWorkspace() {
             `From: ${email.senderEmail}`,
             `To: ${email.recipients}`,
             `Subject: ${email.subject}`,
-            safeAtts ? `Safe Attachments: ${safeAtts}` : `Safe Attachments: (none)`,
+            safeAtts ? `Attachments Kept (filenames only): ${safeAtts}` : `Attachments Kept (filenames only): (none)`,
             "",
             email.body,
           ].join("\n")
@@ -405,7 +407,7 @@ export default function GuardianWorkspace() {
     if (!rep) return;
     const currentHash = currentInputHash(wf, email, share, submission);
     if (rep.inputSha256 !== currentHash) {
-      setError("Input changed since the last check. Click Run Safety Check ($0) first.");
+      setError("Input changed since the last check. Click Run Safety Check (No AI Fee) first.");
       return;
     }
     const rec = createApproval(rep, {
@@ -476,9 +478,12 @@ export default function GuardianWorkspace() {
           ? { ...share, rawPayload: share.rawPayload.replace('"reader"', '"writer"') + " " }
           : { ...submission, competitionId: `${submission.competitionId}-tampered` }
       : basePayload;
+    setExecBusy(true);
+    setError("");
     try {
       const res = await fetch("/api/guardian/execute", {
         method: "POST",
+        cache: "no-store",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           workflow: wf,
@@ -521,6 +526,8 @@ export default function GuardianWorkspace() {
       setExecResults((prev) => ({ ...prev, [wf]: { status: res.status, body } }));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Server execution check failed.");
+    } finally {
+      setExecBusy(false);
     }
   }
 
@@ -535,8 +542,12 @@ export default function GuardianWorkspace() {
       <div className="scope-banner" role="note" data-testid="scope-banner">
         <strong>Scope boundary:</strong> {SCOPE_BOUNDARY_NOTICE}
       </div>
+      <p className="muted small" style={{ margin: "-6px 0 0" }}>
+        <strong>Outcomes:</strong> HOLD = blocking risk detected · REVIEW = warning or unverified input · CLEAR = no
+        issues detected in supplied data (common formats only; not guaranteed safe).
+      </p>
 
-      <nav className="tabs" role="tablist" aria-label="Safety workflows">
+      <div className="tabs" role="tablist" aria-label="Safety workflows">
         {(
           [
             { id: "email", label: "Pre-Send Email", sub: "Sender, secrets & facts" },
@@ -544,24 +555,43 @@ export default function GuardianWorkspace() {
             { id: "submission", label: "Submission Gate", sub: "Unique ID & deadlines" },
             { id: "factcheck", label: "AI Fact-Check (v1)", sub: "Quote-locked claims" },
           ] as Array<{ id: TabId; label: string; sub: string }>
-        ).map((t) => (
+        ).map((t, idx, arr) => (
           <button
             key={t.id}
+            id={`tab-btn-${t.id}`}
             type="button"
             role="tab"
             aria-selected={tab === t.id}
+            aria-controls={`panel-${t.id}`}
+            tabIndex={tab === t.id ? 0 : -1}
             data-testid={`tab-${t.id}`}
             className={`tab-btn${tab === t.id ? " tab-on" : ""}`}
             onClick={() => {
               setTab(t.id);
               setError("");
             }}
+            onKeyDown={(e) => {
+              if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+              e.preventDefault();
+              const nextIdx =
+                e.key === "Home"
+                  ? 0
+                  : e.key === "End"
+                    ? arr.length - 1
+                    : e.key === "ArrowRight"
+                      ? (idx + 1) % arr.length
+                      : (idx - 1 + arr.length) % arr.length;
+              const nextTab = arr[nextIdx].id;
+              setTab(nextTab);
+              setError("");
+              window.setTimeout(() => document.getElementById(`tab-btn-${nextTab}`)?.focus(), 0);
+            }}
           >
             <span className="tab-title">{t.label}</span>
             <span className="tab-sub">{t.sub}</span>
           </button>
         ))}
-      </nav>
+      </div>
 
       {toast && (
         <div className="toast" role="status">
@@ -569,6 +599,7 @@ export default function GuardianWorkspace() {
         </div>
       )}
 
+      <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-btn-${tab}`}>
       {tab === "factcheck" ? (
         <div className="card v1-wrap">
           <p className="note small">
@@ -589,16 +620,24 @@ export default function GuardianWorkspace() {
                       ? "Share, Drive Exposure & Billing Gate"
                       : "Submission, Unique-ID & Deadline Gate"}
                 </h2>
-                <p className="muted small">Stateless $0 engine · zero login · no database storage (evaluated in memory by server route).</p>
+                <p className="muted small">
+                  Checks run on this app&apos;s server in memory (no database, no external send, no per-check AI API
+                  charge for rules). Use synthetic or redacted data.{" "}
+                  {tab === "email"
+                    ? "Not inspected: Gmail/SMTP state or attachment file contents (filenames only)."
+                    : tab === "share"
+                      ? "Not inspected: live Google Drive or AWS API state beyond pasted JSON/text."
+                      : "Not inspected: live portal submission state or latest web rules."}
+                </p>
               </div>
               <button
                 type="button"
-                className="ghost"
+                className="chip chip-on"
                 disabled={busy}
                 data-testid={`load-preset-${tab}`}
                 onClick={() => void loadPreset(tab)}
               >
-                Load realistic incident example
+                Try synthetic incident
               </button>
             </div>
 
@@ -727,7 +766,7 @@ export default function GuardianWorkspace() {
                     <input
                       id="sub-name"
                       value={submission.competitionName}
-                      placeholder="AWS Amplify Your Ideas"
+                      placeholder="City Data Jam (sample)"
                       onChange={(e) => updateSubmission({ competitionName: e.target.value })}
                     />
                   </div>
@@ -736,7 +775,7 @@ export default function GuardianWorkspace() {
                     <input
                       id="sub-id"
                       value={submission.competitionId}
-                      placeholder="f6996585-e410-3e91-911c-cffaf779e7ae"
+                      placeholder="https://citydatajam.example/2027"
                       onChange={(e) => updateSubmission({ competitionId: e.target.value })}
                     />
                   </div>
@@ -748,7 +787,7 @@ export default function GuardianWorkspace() {
                       id="sub-existing"
                       rows={2}
                       value={submission.existingSubmissions}
-                      placeholder="Before You Send"
+                      placeholder="Street Map Helper"
                       onChange={(e) => updateSubmission({ existingSubmissions: e.target.value })}
                     />
                   </div>
@@ -758,7 +797,7 @@ export default function GuardianWorkspace() {
                       id="sub-existing-ids"
                       rows={2}
                       value={submission.existingSubmissionIds}
-                      placeholder="f6996585-e410-3e91-911c-cffaf779e7ae:Before You Send"
+                      placeholder="https://citydatajam.example/2027:Street Map Helper"
                       onChange={(e) => updateSubmission({ existingSubmissionIds: e.target.value })}
                     />
                   </div>
@@ -803,26 +842,36 @@ export default function GuardianWorkspace() {
                 </div>
                 <div className="three-col">
                   <div>
-                    <label htmlFor="sub-now">Evaluation time (ISO / KST)</label>
-                    <input
+                    <span className="label-text" id="sub-now-lbl" style={{ display: "block", fontSize: 14, fontWeight: 600, marginTop: 10 }}>
+                      Evaluation time (server clock)
+                    </span>
+                    <div
                       id="sub-now"
-                      value={submission.nowIso}
-                      onChange={(e) => updateSubmission({ nowIso: e.target.value })}
-                    />
+                      className="note small"
+                      role="status"
+                      aria-labelledby="sub-now-lbl"
+                      style={{ margin: "6px 0 12px" }}
+                    >
+                      {reports.submission?.checkedAt
+                        ? `${reports.submission.checkedAt} (server)`
+                        : "Server clock enforced (UTC)"}
+                    </div>
                   </div>
                   <div>
-                    <label htmlFor="sub-start">Build window start</label>
+                    <label htmlFor="sub-start">Build window start (ISO with timezone)</label>
                     <input
                       id="sub-start"
                       value={submission.buildWindowStartIso}
+                      placeholder="2027-05-01T00:00:00+09:00"
                       onChange={(e) => updateSubmission({ buildWindowStartIso: e.target.value })}
                     />
                   </div>
                   <div>
-                    <label htmlFor="sub-deadline">Official deadline</label>
+                    <label htmlFor="sub-deadline">Official deadline (ISO with timezone)</label>
                     <input
                       id="sub-deadline"
                       value={submission.deadlineIso}
+                      placeholder="2027-06-15T16:59:00+09:00"
                       onChange={(e) => updateSubmission({ deadlineIso: e.target.value })}
                     />
                   </div>
@@ -841,7 +890,7 @@ export default function GuardianWorkspace() {
                     <input
                       id="sub-tag"
                       value={submission.requiredHashtag}
-                      placeholder="#AWSAmplifyCompetition"
+                      placeholder="#CityDataJam"
                       onChange={(e) => updateSubmission({ requiredHashtag: e.target.value })}
                     />
                   </div>
@@ -875,20 +924,22 @@ export default function GuardianWorkspace() {
                     />
                   </div>
                   <div>
-                    <label htmlFor="sub-exp">Credit expiry (ISO)</label>
+                    <label htmlFor="sub-exp">Credit expiry (ISO with timezone)</label>
                     <input
                       id="sub-exp"
                       value={submission.freeCreditExpiryIso}
+                      placeholder="2027-05-31T23:59:00Z"
                       onChange={(e) => updateSubmission({ freeCreditExpiryIso: e.target.value })}
                     />
                   </div>
                 </div>
                 <div className="two-col">
                   <div>
-                    <label htmlFor="sub-end">Judging end (ISO)</label>
+                    <label htmlFor="sub-end">Judging end (ISO with timezone)</label>
                     <input
                       id="sub-end"
                       value={submission.judgingEndIso}
+                      placeholder="2027-07-01T23:59:00Z"
                       onChange={(e) => updateSubmission({ judgingEndIso: e.target.value })}
                     />
                   </div>
@@ -924,7 +975,7 @@ export default function GuardianWorkspace() {
                 data-testid={`run-check-${tab}`}
                 onClick={() => void runCheck(tab)}
               >
-                {busy ? "Checking..." : "Run Safety Check ($0)"}
+                {busy ? "Checking..." : "Run Safety Check (No AI Fee)"}
               </button>
               {activeReport && activeReport.findings.some((f) => f.autoFixable) && (
                 <button
@@ -951,6 +1002,9 @@ export default function GuardianWorkspace() {
           {activeReport && activeWf && (
             <div
               className={`card gate-card gate-${inputMutatedSinceCheck ? "HOLD" : activeReport.gateDecision}`}
+              role="region"
+              aria-live="polite"
+              aria-label="Safety gate decision"
               data-testid={`gate-status-${activeWf}`}
             >
               <div className="row gap wrap">
@@ -1000,7 +1054,17 @@ export default function GuardianWorkspace() {
                 {hasDiffChanges ? (
                   <pre className="diff-view" data-testid="diff-view">
                     {diffLines.slice(0, 60).map((line, i) => (
-                      <div key={i} className={`diff-line dl-${line.kind}`}>
+                      <div
+                        key={i}
+                        className={`diff-line dl-${line.kind}`}
+                        aria-label={
+                          line.kind === "removed"
+                            ? "Removed line"
+                            : line.kind === "added"
+                              ? "Added line"
+                              : undefined
+                        }
+                      >
                         <span className="diff-mark">{line.kind === "removed" ? "-" : line.kind === "added" ? "+" : " "}</span>
                         {line.kind === "removed" ? redactSensitiveText(line.text).redacted || " " : line.text || " "}
                       </div>
@@ -1059,6 +1123,7 @@ export default function GuardianWorkspace() {
                     setReviewerNotes((prev) => ({ ...prev, [activeWf]: e.target.value }));
                   }}
                 />
+                {error && <p className="error small" role="alert" style={{ marginTop: 8 }}>{error}</p>}
                 <button
                   type="button"
                   className="primary"
@@ -1078,6 +1143,12 @@ export default function GuardianWorkspace() {
                 <h3>Audit Receipt Issued</h3>
                 <code className="rule-id">receipt: {verifiedReceipt.receiptSha256.slice(0, 16)}</code>
               </div>
+              <p className="note small" style={{ margin: "0 0 10px" }}>
+                <strong>Verification model:</strong> Input SHA-256 hashes the checked draft; Receipt SHA-256 hashes
+                this local browser approval (unsigned; no user login or legal signature). Server Gate
+                (<code>/api/guardian/execute</code>) checks a 15-min per-instance HMAC <code>checkToken</code> and
+                re-runs rules in dry-run mode only (no real email, Drive, or portal send).
+              </p>
               <pre className="receipt-text">{verifiedReceipt.receiptText}</pre>
               {receiptPngUrl && (
                 <div className="receipt-png-wrap" data-testid="receipt-png-preview">
@@ -1099,7 +1170,7 @@ export default function GuardianWorkspace() {
                   className="primary"
                   onClick={() => copyToClipboard(activeReport.redactedOrFixedPayload, flash)}
                 >
-                  Copy Safe Payload
+                  Copy Redacted / Sanitized Draft
                 </button>
                 <button
                   type="button"
@@ -1111,14 +1182,16 @@ export default function GuardianWorkspace() {
                 <button
                   type="button"
                   className="ghost"
+                  disabled={execBusy}
                   data-testid={`exec-ok-${activeWf}`}
                   onClick={() => void runServerExecution(activeWf, false)}
                 >
-                  Execute Dry-Run via Server Gate
+                  {execBusy ? "Verifying..." : "Execute Dry-Run via Server Gate"}
                 </button>
                 <button
                   type="button"
                   className="ghost"
+                  disabled={execBusy}
                   data-testid={`exec-tamper-${activeWf}`}
                   onClick={() => void runServerExecution(activeWf, true)}
                 >
@@ -1134,8 +1207,10 @@ export default function GuardianWorkspace() {
                   Download JSON Audit Log
                 </button>
               </div>
+              {error && <p className="error small" role="alert" style={{ marginTop: 8 }}>{error}</p>}
               {execResults[activeWf] && (
                 <div
+                  role={execResults[activeWf]!.body.executed ? "status" : "alert"}
                   className={`note small exec-result ${execResults[activeWf]!.body.executed ? "er-ok" : "er-block"}`}
                   data-testid={`exec-result-${activeWf}`}
                 >
@@ -1151,6 +1226,7 @@ export default function GuardianWorkspace() {
           )}
         </>
       )}
+      </div>
 
       <div className="card history-card" data-testid="history-panel">
         <div className="row gap wrap">

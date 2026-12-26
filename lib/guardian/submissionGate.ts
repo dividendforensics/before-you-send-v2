@@ -206,7 +206,7 @@ export function evaluateSubmissionGate(rawInput: SubmissionGateInput, nowOverrid
       title: "Empty submission form — nothing to inspect",
       evidence: "competitionName, competitionId, deadlineIso, youtubeTitle, and youtubeDescription are empty",
       explanation: "Running a check on a blank submission form cannot confirm eligibility or deadline safety.",
-      suggestedFix: "Fill in competition metadata or click Load realistic incident example.",
+      suggestedFix: "Fill in competition metadata or click Try synthetic incident.",
       autoFixable: false,
       fieldPath: "competitionId",
     });
@@ -218,14 +218,15 @@ export function evaluateSubmissionGate(rawInput: SubmissionGateInput, nowOverrid
       uninspectedNotice,
       checkedAt: nowOverrideIso ?? new Date().toISOString(),
       inputSha256,
-      engineMode: "deterministic-offline ($0)",
+      engineMode: "server-in-memory-rules (no AI API fee)",
       scopeNotice: SCOPE_BOUNDARY_NOTICE,
     };
   }
 
-  const effectiveNowRaw = nowOverrideIso ?? (input.nowIso.trim() || new Date().toISOString());
-  const nowParsed = parseStrictIsoTimestamp(effectiveNowRaw);
-  const checkedAt = effectiveNowRaw;
+  const effectiveNowRaw = nowOverrideIso?.trim() || input.nowIso.trim() || new Date().toISOString();
+  const parsedEffective = parseStrictIsoTimestamp(effectiveNowRaw);
+  const nowParsed = parsedEffective.ok ? parsedEffective : parseStrictIsoTimestamp(new Date().toISOString());
+  const checkedAt = parsedEffective.ok ? effectiveNowRaw : new Date().toISOString();
 
   let fixedTitle = input.youtubeTitle;
   let fixedDesc = input.youtubeDescription;
@@ -379,7 +380,39 @@ export function evaluateSubmissionGate(rawInput: SubmissionGateInput, nowOverrid
   };
 
   const dlParsed = checkStrictTs("deadlineIso", input.deadlineIso, "block");
-  if (!nowOverrideIso && input.nowIso.trim()) checkStrictTs("nowIso", input.nowIso, "warn");
+  if (!input.deadlineIso.trim()) {
+    findings.push({
+      id: "sub-dl-missing",
+      workflow: "submission",
+      ruleId: "SUBMISSION_MISSING_DEADLINE",
+      severity: "warn",
+      title: "Official submission deadline is missing",
+      evidence: "deadlineIso is empty",
+      explanation: "Without an official deadline timestamp, the gate cannot confirm whether the competition is still open or inside the final freeze window.",
+      suggestedFix: "Enter the official deadline with explicit timezone (e.g., 2027-06-15T16:59:00+09:00).",
+      autoFixable: false,
+      fieldPath: "deadlineIso",
+    });
+  }
+  if (!nowOverrideIso && input.nowIso.trim()) {
+    checkStrictTs("nowIso", input.nowIso, "warn");
+  } else if (nowOverrideIso && input.nowIso.trim()) {
+    const clientNow = parseStrictIsoTimestamp(input.nowIso);
+    if (clientNow.ok && nowParsed.ok && nowParsed.ms - clientNow.ms > 5 * 60 * 1000) {
+      findings.push({
+        id: "sub-clock-backdated",
+        workflow: "submission",
+        ruleId: "SUBMISSION_CLOCK_BACKDATED",
+        severity: "warn",
+        title: "Client evaluation time is in the past; real server clock was enforced",
+        evidence: `clientNow=${input.nowIso} | serverNow=${checkedAt}`,
+        explanation: "Deadlines are always checked against real server time so past dates cannot mask a closed competition.",
+        suggestedFix: "Leave Evaluation time blank; the server clock is enforced automatically.",
+        autoFixable: false,
+        fieldPath: "nowIso",
+      });
+    }
+  }
   const startParsed = checkStrictTs("buildWindowStartIso", input.buildWindowStartIso, "warn");
   const expParsed = checkStrictTs("freeCreditExpiryIso", input.freeCreditExpiryIso, "warn");
   const endParsed = checkStrictTs("judgingEndIso", input.judgingEndIso, "warn");
@@ -622,7 +655,7 @@ export function evaluateSubmissionGate(rawInput: SubmissionGateInput, nowOverrid
     uninspectedNotice,
     checkedAt,
     inputSha256,
-    engineMode: "deterministic-offline ($0)",
+    engineMode: "server-in-memory-rules (no AI API fee)",
     scopeNotice: SCOPE_BOUNDARY_NOTICE,
   };
 }

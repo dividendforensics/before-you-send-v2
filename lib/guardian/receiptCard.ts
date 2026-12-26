@@ -130,7 +130,7 @@ export function renderGuardianReceiptPng(report: GuardianReport, record: Approva
   if (visible.length === 0) {
     ctx.fillStyle = "#86efac";
     ctx.font = "20px system-ui, -apple-system, Segoe UI, sans-serif";
-    ctx.fillText("No blocking or warning rules fired for this snapshot.", 84, 408);
+    ctx.fillText("No blocking or warning rules fired for supplied data (common formats only; not guaranteed safe).", 84, 408);
   } else {
     visible.forEach((f, i) => {
       const y = 400 + i * 32;
@@ -150,7 +150,7 @@ export function renderGuardianReceiptPng(report: GuardianReport, record: Approva
   }
 
   // Scope boundary footer
-  ctx.fillStyle = "#64748b";
+  ctx.fillStyle = "#94a3b8";
   ctx.font = "14px system-ui, -apple-system, Segoe UI, sans-serif";
   const footer = truncateToWidth(ctx, `Scope: ${report.scopeNotice}`, 1030);
   ctx.fillText(footer, 84, 602, 1030);

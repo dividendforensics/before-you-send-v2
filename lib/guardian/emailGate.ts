@@ -153,6 +153,7 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
   const findings: Finding[] = [];
   const uninspectedNotice: string[] = [
     "Does not connect to Gmail, Outlook, or SMTP servers; checks only the pasted draft, recipients, filenames, and source excerpt.",
+    "Attachment file contents are never uploaded or scanned (filenames only).",
   ];
   const checkedAt = nowIso ?? new Date().toISOString();
   const inputSha256 = sha256Hex(canonicalStringify(input));
@@ -167,7 +168,7 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
       title: "Empty email draft — nothing to inspect",
       evidence: "subject, body, recipients, and attachments are all empty",
       explanation: "Running a check on a blank form cannot verify safety.",
-      suggestedFix: "Paste an email draft, recipient list, or click Load realistic incident example.",
+      suggestedFix: "Paste an email draft, recipient list, or click Try synthetic incident.",
       autoFixable: false,
       fieldPath: "body",
     });
@@ -179,7 +180,7 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
       uninspectedNotice,
       checkedAt,
       inputSha256,
-      engineMode: "deterministic-offline ($0)",
+      engineMode: "server-in-memory-rules (no AI API fee)",
       scopeNotice: SCOPE_BOUNDARY_NOTICE,
     };
   }
@@ -471,7 +472,7 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
     `From: ${safeFrom}`,
     `To: ${safeTo}`,
     `Subject: ${fixedSubject}`,
-    safeAttachments.length > 0 ? `Safe Attachments: ${safeAttachments.join(", ")}` : `Safe Attachments: (none)`,
+    safeAttachments.length > 0 ? `Attachments Kept (filenames only): ${safeAttachments.join(", ")}` : `Attachments Kept (filenames only): (none)`,
     "",
     fixedBody,
   ].join("\n");
@@ -484,7 +485,7 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
     uninspectedNotice,
     checkedAt,
     inputSha256,
-    engineMode: "deterministic-offline ($0)",
+    engineMode: "server-in-memory-rules (no AI API fee)",
     scopeNotice: SCOPE_BOUNDARY_NOTICE,
   };
 }

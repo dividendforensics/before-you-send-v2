@@ -3,6 +3,7 @@
 // verifies approval integrity and exact inputSha256 binding, and invokes the side-effect sink ONLY when verified.
 
 import { verifyApproval, type VerifyApprovalOptions } from "./approval.ts";
+import { parseStrictIsoTimestamp } from "./time.ts";
 import { evaluateEmailGate } from "./emailGate.ts";
 import { evaluateShareGate } from "./shareGate.ts";
 import { evaluateSubmissionGate } from "./submissionGate.ts";
@@ -23,7 +24,7 @@ export type GuardedRequest =
   | { workflow: "submission"; payload: SubmissionGateInput };
 
 export interface ExecuteOutcome {
-  httpStatus: 200 | 403 | 409;
+  httpStatus: 200 | 403 | 409 | 503;
   result: ExecutionResult;
   report: GuardianReport;
 }
@@ -53,9 +54,18 @@ export function executeWithGuard(
   nowIso?: string,
   options?: ExecuteWithGuardOptions,
 ): ExecuteOutcome {
-  const freshReport = evaluateFresh(req, nowIso);
+  const trimmedNow = nowIso?.trim() ?? "";
+  const parsedNow = trimmedNow ? parseStrictIsoTimestamp(trimmedNow) : { ok: false as const, reason: "empty" as const };
+  const effectiveNowIso = parsedNow.ok ? trimmedNow : new Date().toISOString();
+  const effectiveNowMs =
+    typeof options?.nowMs === "number" && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : parsedNow.ok
+        ? parsedNow.ms
+        : Date.now();
+  const freshReport = evaluateFresh(req, effectiveNowIso);
   const verifyOpts: VerifyApprovalOptions | undefined = options?.enforceExpiry
-    ? { enforceExpiry: true, nowMs: options.nowMs, maxAgeMs: options.maxAgeMs }
+    ? { enforceExpiry: true, nowMs: effectiveNowMs, maxAgeMs: options.maxAgeMs }
     : undefined;
   const check = verifyApproval(freshReport, approval, verifyOpts);
   const executionMode = "dry-run-local (no external SMTP/Drive/portal call)" as const;
@@ -81,8 +91,14 @@ export function executeWithGuard(
   if (options?.verifyToken) {
     const tokRes = options.verifyToken(freshReport);
     if (!tokRes.ok) {
+      const httpStatus: 403 | 409 | 503 =
+        tokRes.code === "ERR_INPUT_MUTATED"
+          ? 409
+          : tokRes.code === "ERR_TOKEN_STORE_SATURATED"
+            ? 503
+            : 403;
       return {
-        httpStatus: tokRes.code === "ERR_INPUT_MUTATED" ? 409 : 403,
+        httpStatus,
         report: freshReport,
         result: {
           ok: false,
@@ -111,7 +127,7 @@ export function executeWithGuard(
       expectedInputSha256: approval.reportInputSha256,
       actualInputSha256: freshReport.inputSha256,
       receiptSha256: check.receiptSha256,
-      executedAt: nowIso ?? new Date().toISOString(),
+      executedAt: effectiveNowIso,
       actionSummary,
     },
   };

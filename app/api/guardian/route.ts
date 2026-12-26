@@ -56,18 +56,42 @@ const RequestSchema = z.discriminatedUnion("workflow", [
   z.object({ workflow: z.literal("submission"), payload: SubmissionSchema }),
 ]);
 
+const NO_STORE_HEADERS = { "Cache-Control": "no-store" } as const;
+
 async function readBoundedJson(req: NextRequest): Promise<{ ok: true; data: unknown } | { ok: false; status: number; message: string }> {
   const ct = (req.headers.get("content-type") ?? "").toLowerCase();
-  if (!ct.includes("application/json")) {
+  if (ct.split(";")[0].trim() !== "application/json") {
     return { ok: false, status: 415, message: "Content-Type must be application/json." };
   }
   const declaredLen = Number(req.headers.get("content-length") ?? "0");
   if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
     return { ok: false, status: 413, message: `Request body exceeds ${MAX_BODY_BYTES} bytes.` };
   }
-  const text = await req.text();
-  if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) {
-    return { ok: false, status: 413, message: `Request body exceeds ${MAX_BODY_BYTES} bytes.` };
+  let text = "";
+  try {
+    if (req.body) {
+      const reader = req.body.getReader();
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          await reader.cancel();
+          return { ok: false, status: 413, message: `Request body exceeds ${MAX_BODY_BYTES} bytes.` };
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+    } else {
+      text = await req.text();
+      if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) {
+        return { ok: false, status: 413, message: `Request body exceeds ${MAX_BODY_BYTES} bytes.` };
+      }
+    }
+  } catch {
+    return { ok: false, status: 400, message: "Failed to read valid UTF-8 request body." };
   }
   try {
     return { ok: true, data: JSON.parse(text) };
@@ -84,13 +108,13 @@ export async function POST(req: NextRequest) {
       const msg = `Too many safety checks from this IP. Try again in ${rl.retryAfterSec}s.`;
       return NextResponse.json(
         { error: msg, message: msg, code: "ERR_RATE_LIMITED", retryAfterSec: rl.retryAfterSec },
-        { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } },
+        { status: 429, headers: { ...NO_STORE_HEADERS, "Retry-After": String(rl.retryAfterSec) } },
       );
     }
 
     const raw = await readBoundedJson(req);
     if (!raw.ok) {
-      return NextResponse.json({ error: raw.message, message: raw.message }, { status: raw.status });
+      return NextResponse.json({ error: raw.message, message: raw.message }, { status: raw.status, headers: NO_STORE_HEADERS });
     }
 
     const parsed = RequestSchema.safeParse(raw.data);
@@ -98,27 +122,28 @@ export async function POST(req: NextRequest) {
       const firstIssue = parsed.error.issues[0]?.message ?? "Invalid request payload";
       return NextResponse.json(
         { error: firstIssue, message: firstIssue, issues: parsed.error.issues.slice(0, 5) },
-        { status: 400 },
+        { status: 400, headers: NO_STORE_HEADERS },
       );
     }
 
     const { workflow, payload } = parsed.data;
+    const serverNowIso = new Date().toISOString();
     const report =
       workflow === "email"
-        ? evaluateEmailGate(payload)
+        ? evaluateEmailGate(payload, serverNowIso)
         : workflow === "share"
-          ? evaluateShareGate(payload)
-          : evaluateSubmissionGate(payload);
+          ? evaluateShareGate(payload, serverNowIso)
+          : evaluateSubmissionGate(payload, serverNowIso);
     const checkToken = issueServerCheckToken(workflow, report.inputSha256);
-    return NextResponse.json({ ...report, checkToken }, { status: 200 });
+    return NextResponse.json({ ...report, checkToken }, { status: 200, headers: NO_STORE_HEADERS });
   } catch (err) {
     if (err instanceof ServerSecretUnconfiguredError) {
       return NextResponse.json(
         { error: err.message, message: err.message, code: err.code },
-        { status: 503 },
+        { status: 503, headers: NO_STORE_HEADERS },
       );
     }
     const msg = err instanceof Error ? err.message : "Evaluation error";
-    return NextResponse.json({ error: msg, message: msg }, { status: 500 });
+    return NextResponse.json({ error: msg, message: msg }, { status: 500, headers: NO_STORE_HEADERS });
   }
 }

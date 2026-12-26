@@ -40,6 +40,7 @@ function buildReceiptText(report: GuardianReport, record: ApprovalRecord): strin
     `Workflow: ${report.workflow.toUpperCase()} | Gate: ${report.gateDecision} | Engine: ${report.engineMode}`,
     `Input SHA-256: ${record.reportInputSha256}`,
     `Receipt SHA-256: ${record.receiptSha256}`,
+    `Checked At: ${report.checkedAt}`,
     `Approved At: ${record.approvedAt}`,
     `Auto-Fix Applied: ${record.appliedAutoFix ? "yes" : "no"}`,
     `Findings: ${report.findings.length} (${report.findings.filter((f) => f.severity === "block").length} block, ${report.findings.filter((f) => f.severity === "warn").length} warn)`,
@@ -64,6 +65,7 @@ export function createApproval(report: GuardianReport, options: ApprovalOptions)
   const safeNote = redactSensitiveText(options.reviewerNote.slice(0, 500)).redacted.slice(0, 500);
   const base = {
     workflow: report.workflow,
+    gateDecision: report.gateDecision,
     reportInputSha256: report.inputSha256,
     approvedAt,
     acknowledgedFindingIds: [...new Set(options.acknowledgedFindingIds)].sort(),
@@ -163,6 +165,7 @@ export function verifyApproval(
 
   const expectedBase = {
     workflow: approval.workflow,
+    ...(approval.gateDecision !== undefined ? { gateDecision: approval.gateDecision } : {}),
     reportInputSha256: approval.reportInputSha256,
     approvedAt: approval.approvedAt,
     acknowledgedFindingIds: canonicalAckIds,
@@ -182,7 +185,13 @@ export function verifyApproval(
   if (options?.enforceExpiry) {
     const nowMs = options.nowMs ?? Date.now();
     const maxAgeMs = options.maxAgeMs ?? DEFAULT_APPROVAL_MAX_AGE_MS;
-    if (nowMs - approvedMs > maxAgeMs || approvedMs - nowMs > MAX_APPROVAL_FUTURE_SKEW_MS) {
+    if (
+      !Number.isFinite(nowMs) ||
+      !Number.isFinite(maxAgeMs) ||
+      maxAgeMs <= 0 ||
+      nowMs - approvedMs > maxAgeMs ||
+      approvedMs - nowMs > MAX_APPROVAL_FUTURE_SKEW_MS
+    ) {
       return {
         ok: false,
         code: "ERR_APPROVAL_EXPIRED",
@@ -224,6 +233,14 @@ export function verifyApproval(
       ok: false,
       code: "ERR_APPROVAL_TAMPERED",
       message: `Unexpected/unmatched acknowledgement ID(s): ${extraIds.join(", ")}`,
+    };
+  }
+
+  if (approval.gateDecision !== undefined && approval.gateDecision !== report.gateDecision) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: `Gate decision changed since approval (${approval.gateDecision} → ${report.gateDecision}). Re-run check and re-approve.`,
     };
   }
 

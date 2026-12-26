@@ -45,7 +45,7 @@ SEGMENTS = [
     ),
     (
         "03_server_gate",
-        "After auto-redacting and approving, the server gate at /api/guardian/execute verifies a short-lived HMAC check token and accepts the valid dry run with HTTP 200. Tamper with a single recipient after approval, and the server blocks execution with HTTP 409 and issues a SHA-256 PNG receipt card containing zero raw secret values.",
+        "After auto-redacting and approving, the server gate at /api/guardian/execute verifies a short-lived per-instance HMAC check token and accepts the valid dry run with HTTP 200. Tamper with a single recipient after approval, and the server blocks execution with HTTP 409 and issues a SHA-256 PNG receipt card with detected secret formats masked.",
         "2 · Server Gate: HMAC Token · HTTP 200 / 409 · Masked PNG Receipt",
     ),
     (
@@ -60,7 +60,7 @@ SEGMENTS = [
     ),
     (
         "06_v1_wrap",
-        "Finally, the original Quote-Locked AI fact-checker remains on tab four. Before You Send 2.0 runs at zero dollars offline by default, discloses its exact scope boundary, and is ready for AWS Amplify Gen 3.",
+        "Finally, the original Quote-Locked AI fact-checker remains on tab four. Before You Send 2.0 runs deterministic rules in server memory with no per-check AI API fee, discloses its exact scope boundary, and is ready for AWS Amplify Gen 3.",
         "5 · Preserved v1 Fact-Checker · Honest Scope · AWS Amplify Gen 3",
     ),
 ]

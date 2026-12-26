@@ -48,6 +48,7 @@ const SubmissionSchema = z.object({
 
 const ApprovalSchema = z.object({
   workflow: z.enum(["email", "share", "submission"]),
+  gateDecision: z.enum(["HOLD", "REVIEW", "CLEAR"]).optional(),
   reportInputSha256: z.string().length(64),
   approvedAt: z.string().max(64),
   acknowledgedFindingIds: z.array(z.string().max(120)).max(200),
@@ -64,18 +65,42 @@ const ExecuteSchema = z.discriminatedUnion("workflow", [
   z.object({ workflow: z.literal("submission"), payload: SubmissionSchema, approval: ApprovalSchema, checkToken: z.string().max(1024).optional() }),
 ]);
 
+const NO_STORE_HEADERS = { "Cache-Control": "no-store" } as const;
+
 async function readBoundedJson(req: NextRequest): Promise<{ ok: true; data: unknown } | { ok: false; status: number; message: string }> {
   const ct = (req.headers.get("content-type") ?? "").toLowerCase();
-  if (!ct.includes("application/json")) {
+  if (ct.split(";")[0].trim() !== "application/json") {
     return { ok: false, status: 415, message: "Content-Type must be application/json." };
   }
   const declaredLen = Number(req.headers.get("content-length") ?? "0");
   if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
     return { ok: false, status: 413, message: `Request body exceeds ${MAX_BODY_BYTES} bytes.` };
   }
-  const text = await req.text();
-  if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) {
-    return { ok: false, status: 413, message: `Request body exceeds ${MAX_BODY_BYTES} bytes.` };
+  let text = "";
+  try {
+    if (req.body) {
+      const reader = req.body.getReader();
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          await reader.cancel();
+          return { ok: false, status: 413, message: `Request body exceeds ${MAX_BODY_BYTES} bytes.` };
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+    } else {
+      text = await req.text();
+      if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) {
+        return { ok: false, status: 413, message: `Request body exceeds ${MAX_BODY_BYTES} bytes.` };
+      }
+    }
+  } catch {
+    return { ok: false, status: 400, message: "Failed to read valid UTF-8 request body." };
   }
   try {
     return { ok: true, data: JSON.parse(text) };
@@ -92,13 +117,13 @@ export async function POST(req: NextRequest) {
       const msg = `Too many execution checks from this IP. Try again in ${rl.retryAfterSec}s.`;
       return NextResponse.json(
         { ok: false, executed: false, code: "ERR_RATE_LIMITED", retryAfterSec: rl.retryAfterSec, error: msg, message: msg },
-        { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } },
+        { status: 429, headers: { ...NO_STORE_HEADERS, "Retry-After": String(rl.retryAfterSec) } },
       );
     }
 
     const raw = await readBoundedJson(req);
     if (!raw.ok) {
-      return NextResponse.json({ ok: false, executed: false, error: raw.message, message: raw.message }, { status: raw.status });
+      return NextResponse.json({ ok: false, executed: false, error: raw.message, message: raw.message }, { status: raw.status, headers: NO_STORE_HEADERS });
     }
 
     const parsed = ExecuteSchema.safeParse(raw.data);
@@ -106,7 +131,7 @@ export async function POST(req: NextRequest) {
       const firstIssue = parsed.error.issues[0]?.message ?? "Invalid execute payload";
       return NextResponse.json(
         { ok: false, executed: false, error: firstIssue, message: firstIssue, issues: parsed.error.issues.slice(0, 5) },
-        { status: 400 },
+        { status: 400, headers: NO_STORE_HEADERS },
       );
     }
 
@@ -117,28 +142,31 @@ export async function POST(req: NextRequest) {
           ? { workflow: "share" as const, payload: parsed.data.payload }
           : { workflow: "submission" as const, payload: parsed.data.payload };
 
+    const serverNowMs = Date.now();
+    const serverNowIso = new Date(serverNowMs).toISOString();
     const outcome = executeWithGuard(
       reqObj,
       parsed.data.approval,
       (report, record) => {
         return `Dry-run accepted ${report.workflow.toUpperCase()} (${report.gateDecision}) input=${report.inputSha256.slice(0, 12)} receipt=${record.receiptSha256.slice(0, 12)}`;
       },
-      undefined,
+      serverNowIso,
       {
         enforceExpiry: true,
-        verifyToken: (report) => consumeServerCheckToken(parsed.data.checkToken, reqObj.workflow, report.inputSha256),
+        nowMs: serverNowMs,
+        verifyToken: (report) => consumeServerCheckToken(parsed.data.checkToken, reqObj.workflow, report.inputSha256, serverNowMs),
       },
     );
 
-    return NextResponse.json(outcome.result, { status: outcome.httpStatus });
+    return NextResponse.json(outcome.result, { status: outcome.httpStatus, headers: NO_STORE_HEADERS });
   } catch (err) {
     if (err instanceof ServerSecretUnconfiguredError) {
       return NextResponse.json(
         { ok: false, executed: false, code: err.code, error: err.message, message: err.message },
-        { status: 503 },
+        { status: 503, headers: NO_STORE_HEADERS },
       );
     }
     const msg = err instanceof Error ? err.message : "Execution gate error";
-    return NextResponse.json({ ok: false, executed: false, error: msg, message: msg }, { status: 500 });
+    return NextResponse.json({ ok: false, executed: false, error: msg, message: msg }, { status: 500, headers: NO_STORE_HEADERS });
   }
 }

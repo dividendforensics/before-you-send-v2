@@ -30,12 +30,31 @@ interface DrivePerm {
   allowFileDiscovery?: boolean;
 }
 
+const KNOWN_PERM_TYPES = new Set(["user", "group", "domain", "anyone", "anyonewithlink"]);
+const KNOWN_READ_ROLES = new Set(["reader", "viewer"]);
+const KNOWN_ALL_ROLES = new Set(["reader", "viewer", "commenter", "writer", "editor", "organizer", "fileorganizer", "owner"]);
+const STRICT_CONDITION_OPS = new Set(["StringEquals", "ArnEquals"]);
+const STRICT_CONDITION_KEYS = new Map<string, RegExp>([
+  ["aws:sourceaccount", /^\d{12}$/],
+  ["aws:principalorgid", /^o-[a-z0-9]{10,32}$/i],
+  ["aws:sourcevpce", /^vpce-[a-f0-9]{8,32}$/i],
+  ["aws:sourcevpc", /^vpc-[a-f0-9]{8,32}$/i],
+  ["aws:sourcearn", /^arn:aws(?:-(?:cn|us-gov|iso|iso-b))?:[a-z0-9-]+:(?:[a-z0-9-]*)?:\d{12}:[A-Za-z0-9_+=,.@:/-]*[A-Za-z0-9_+=,.@:-]$/i],
+]);
+
+interface SgCtx {
+  direction?: "ingress" | "egress";
+  fromPort?: number;
+  toPort?: number;
+  ipProtocol?: string;
+}
+
 interface DriveItem {
   id: string;
   name: string;
   hasExplicitName: boolean;
   mimeType: string;
-  permissions: DrivePerm[];
+  permissions: unknown[];
 }
 
 function decisionOf(findings: Finding[]): GateDecision {
@@ -78,6 +97,20 @@ function isPureUrlList(raw: string): boolean {
   return lines.length > 0 && lines.every((l) => /^https?:\/\/\S+$/i.test(l));
 }
 
+function isOpenInternetCidr(raw: string): boolean {
+  const c = raw.trim();
+  if (c === "0.0.0.0/0" || c === "::/0") return true;
+  return /^(?:0{1,4}:){7}0{1,4}\/0$|^(?:0{1,4}:)*:(?::0{1,4})*\/0$/.test(c);
+}
+
+function isWildcardPrincipalVal(v: unknown): boolean {
+  if (typeof v === "string") {
+    const t = v.trim();
+    return t === "*" || /^arn:aws(?:-(?:cn|us-gov|iso|iso-b))?:iam::\*:root$/i.test(t);
+  }
+  return Array.isArray(v) && v.some(isWildcardPrincipalVal);
+}
+
 function isWildcardArnResource(r: unknown): boolean {
   if (r === "*") return true;
   if (typeof r !== "string") return false;
@@ -87,9 +120,36 @@ function isWildcardArnResource(r: unknown): boolean {
 function hasRestrictiveCondition(cond: unknown): boolean {
   if (!cond || typeof cond !== "object" || Array.isArray(cond)) return false;
   const c = cond as Record<string, unknown>;
-  const json = JSON.stringify(c);
-  if (/0\.0\.0\.0\/0|::\/0/.test(json)) return false;
-  return /(?:aws:SourceArn|aws:SourceVpce|aws:PrincipalOrgID|aws:SourceAccount)/i.test(json);
+  const ops = Object.entries(c);
+  if (ops.length === 0) return false;
+  let foundExactNarrowing = false;
+
+  for (const [op, body] of ops) {
+    // Reject negative, wildcard, IfExists, Null, or set-quantified operators.
+    if (/^(?:ForAnyValue|ForAllValues):/i.test(op) || /IfExists$/i.test(op) || /Not/i.test(op) || /^Null$/i.test(op)) {
+      return false;
+    }
+    if (!STRICT_CONDITION_OPS.has(op)) {
+      return false;
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+    const kv = Object.entries(body as Record<string, unknown>);
+    if (kv.length === 0) return false;
+    for (const [k, rawVal] of kv) {
+      const pattern = STRICT_CONDITION_KEYS.get(k.toLowerCase());
+      if (!pattern) return false;
+      const vals = Array.isArray(rawVal) ? rawVal : [rawVal];
+      if (vals.length === 0) return false;
+      for (const v of vals) {
+        if (typeof v !== "string" || !v.trim()) return false;
+        if (v !== v.trim()) return false;
+        if (v.includes("*") || v.includes("?") || v.includes("${")) return false;
+        if (!pattern.test(v)) return false;
+      }
+      foundExactNarrowing = true;
+    }
+  }
+  return foundExactNarrowing;
 }
 
 function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>, findings: Finding[]) {
@@ -100,10 +160,44 @@ function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>,
   const safeItemId = safeCliToken(item.id, "unknown-id");
   const safeDisplayName = redactSensitiveText(normName).redacted;
 
-  item.permissions.forEach((perm, pIdx) => {
+  if (item.permissions.length === 0) {
+    findings.push({
+      id: `sh-perm-missing-${idx}`,
+      workflow: "share",
+      ruleId: "SHARE_PERMISSIONS_MISSING",
+      severity: "warn",
+      title: `Permissions list is empty for ${safeDisplayName}`,
+      evidence: `${safeDisplayName} (${safeItemId}): permissions=[]`,
+      explanation: "An empty permissions array does not prove a Drive item is private — exports often omit inherited or effective ACLs.",
+      suggestedFix: "Export full Drive permissions (fields=files(id,name,mimeType,permissions)) or verify sharing directly in Google Drive.",
+      autoFixable: false,
+      fieldPath: `items[${idx}].permissions`,
+    });
+    return;
+  }
+
+  item.permissions.forEach((rawPerm, pIdx) => {
+    if (!rawPerm || typeof rawPerm !== "object" || Array.isArray(rawPerm)) {
+      findings.push({
+        id: `sh-perm-inc-${idx}-${pIdx}`,
+        workflow: "share",
+        ruleId: "SHARE_PERMISSION_INCOMPLETE",
+        severity: "warn",
+        title: `Malformed permission entry on ${safeDisplayName}`,
+        evidence: `${safeDisplayName} (${safeItemId}): permissions[${pIdx}] is not an object`,
+        explanation: "An unreadable permission entry prevents verifying whether this file is exposed.",
+        suggestedFix: "Re-export complete Drive permission objects (id, type, role).",
+        autoFixable: false,
+        fieldPath: `items[${idx}].permissions[${pIdx}]`,
+      });
+      return;
+    }
+
+    const perm = rawPerm as DrivePerm;
     const pType = stripZeroWidth(String(perm.type ?? "")).trim().toLowerCase();
     const pId = stripZeroWidth(String(perm.id ?? "")).trim().toLowerCase();
-    const role = stripZeroWidth(String(perm.role ?? "reader")).trim().toLowerCase();
+    const hasExplicitRole = perm.role !== undefined && perm.role !== null && String(perm.role).trim() !== "";
+    const role = hasExplicitRole ? stripZeroWidth(String(perm.role)).trim().toLowerCase() : "reader";
     const safePermId = safeCliToken(perm.id, "anyoneWithLink");
     const isAnyone =
       pType === "anyone" ||
@@ -111,6 +205,56 @@ function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>,
       (!pType && (pId === "anyonewithlink" || pId === "anyone"));
     const effectiveType = pType || (isAnyone ? "anyoneWithLink(by-id)" : "");
     const isDomain = pType === "domain";
+    const roleIsKnown = !hasExplicitRole || KNOWN_ALL_ROLES.has(role);
+    const roleIsReadOnly = hasExplicitRole && KNOWN_READ_ROLES.has(role);
+
+    if ((!pType && !isAnyone) || (pType && !KNOWN_PERM_TYPES.has(pType))) {
+      findings.push({
+        id: `sh-perm-inc-${idx}-${pIdx}`,
+        workflow: "share",
+        ruleId: "SHARE_PERMISSION_INCOMPLETE",
+        severity: "warn",
+        title: `Incomplete or unknown permission type on ${safeDisplayName}`,
+        evidence: `${safeDisplayName} (${safeItemId}): type=${pType || "(missing)"}, role=${role}`,
+        explanation: "Permission type is missing or unrecognized, so exposure cannot be ruled out.",
+        suggestedFix: "Include explicit permission type (user, group, domain, or anyone) and role before treating as clear.",
+        autoFixable: false,
+        fieldPath: `items[${idx}].permissions[${pIdx}]`,
+      });
+      return;
+    }
+
+    if (!hasExplicitRole) {
+      findings.push({
+        id: `sh-perm-norole-${idx}-${pIdx}`,
+        workflow: "share",
+        ruleId: "SHARE_PERMISSION_INCOMPLETE",
+        severity: isAnyone && (isFolder || isSensitive) ? "block" : "warn",
+        title: `Missing permission role on ${safeDisplayName}`,
+        evidence: `${safeDisplayName} (${safeItemId}): type=${effectiveType}, role=(missing)`,
+        explanation: "A permission without an explicit role cannot be assumed read-only; it could grant writer or owner access.",
+        suggestedFix: "Include the explicit role (e.g., reader, writer, owner) in the Drive export or verify directly in Google Drive.",
+        autoFixable: false,
+        fieldPath: `items[${idx}].permissions[${pIdx}]`,
+      });
+      return;
+    }
+
+    if (!roleIsKnown) {
+      findings.push({
+        id: `sh-perm-role-${idx}-${pIdx}`,
+        workflow: "share",
+        ruleId: "SHARE_PERMISSION_UNKNOWN_ROLE",
+        severity: isAnyone && (isFolder || isSensitive) ? "block" : "warn",
+        title: `Unknown permission role (${role}) on ${safeDisplayName}`,
+        evidence: `${safeDisplayName} (${safeItemId}): type=${effectiveType}, role=${role}`,
+        explanation: "Allowlists apply only to known read-only roles (reader/viewer). An unrecognized role requires manual verification.",
+        suggestedFix: "Confirm the exact Drive permission role before sharing.",
+        autoFixable: false,
+        fieldPath: `items[${idx}].permissions[${pIdx}]`,
+      });
+      return;
+    }
 
     if (!isAnyone && !isDomain) return;
 
@@ -128,7 +272,7 @@ function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>,
         autoFixable: false,
         fieldPath: `items[${idx}].permissions[${pIdx}]`,
       });
-    } else if (isAnyone && (isFolder || isSensitive) && !isAllowlisted) {
+    } else if (isAnyone && (isFolder || isSensitive) && !(isAllowlisted && roleIsReadOnly)) {
       const cmd = `gdrive mutate remove-permission ${safeItemId} ${safePermId}`;
       findings.push({
         id: `sh-pub-${idx}-${pIdx}`,
@@ -157,7 +301,7 @@ function evaluateDriveItem(item: DriveItem, idx: number, allowlist: Set<string>,
         autoFixable: false,
         fieldPath: `items[${idx}].permissions[${pIdx}]`,
       });
-    } else if (isAnyone && !isAllowlisted) {
+    } else if (isAnyone && !(isAllowlisted && roleIsReadOnly)) {
       const cmd = `gdrive mutate remove-permission ${safeItemId} ${safePermId}`;
       findings.push({
         id: `sh-pub-link-${idx}-${pIdx}`,
@@ -296,14 +440,67 @@ function scanCloudAndAcl(
     return { recognized, driveCount, limitExceeded };
   }
 
-  const stack: Array<{ node: unknown; depth: number }> = [{ node: parsed, depth: 0 }];
+  const stack: Array<{ node: unknown; depth: number; sgCtx?: SgCtx; inDriveList?: boolean }> = [{ node: parsed, depth: 0 }];
   const visited = new Set<object>();
   let visitedNodes = 0;
   let aclSeq = 0;
+  let incompleteExportFlagged = false;
+
+  const emitSgFinding = (cidr: string, ctx: SgCtx | undefined) => {
+    const direction = ctx?.direction ?? "ingress";
+    const fromPort = ctx?.fromPort;
+    const toPort = ctx?.toPort ?? fromPort;
+    const proto = ctx?.ipProtocol;
+    const isAllProto = proto === "-1" || (typeof proto === "string" && proto.toLowerCase() === "all");
+    const portLabel = isAllProto
+      ? "all"
+      : fromPort !== undefined
+        ? `${fromPort}${toPort !== undefined && toPort !== fromPort ? `-${toPort}` : ""}`
+        : undefined;
+    aclSeq += 1;
+
+    if (direction === "egress") {
+      findings.push({
+        id: `sh-sg-egress-${aclSeq}`,
+        workflow: "share",
+        ruleId: "SHARE_CLOUD_OPEN_EGRESS",
+        severity: "warn",
+        title: `Open outbound egress (${cidr})${portLabel ? ` port ${portLabel}` : ""}`,
+        evidence: `direction=egress, cidr=${cidr}${proto ? `, protocol=${proto}` : ""}${portLabel ? `, port=${portLabel}` : ""}`,
+        explanation: "Unrestricted outbound egress allows resources to reach any external internet host. Confirm whether broad egress is required.",
+        suggestedFix: "Restrict egress rules to required ports/destinations or route through a controlled NAT/VPC endpoint.",
+        autoFixable: false,
+        fieldPath: "rawPayload",
+      });
+      return;
+    }
+
+    const sensitive =
+      isAllProto ||
+      fromPort === undefined ||
+      fromPort === -1 ||
+      [...SENSITIVE_PORTS].some((p) => fromPort <= p && (toPort ?? fromPort) >= p);
+    findings.push({
+      id: `sh-sg-open-${aclSeq}`,
+      workflow: "share",
+      ruleId: "SHARE_CLOUD_PUBLIC_EXPOSURE",
+      severity: sensitive ? "block" : "warn",
+      title: `Open internet ingress (${cidr})${portLabel ? ` port ${portLabel}` : ""}`,
+      evidence: `direction=ingress, cidr=${cidr}${proto ? `, protocol=${proto}` : ""}${portLabel ? `, port=${portLabel}` : ""}`,
+      explanation: sensitive
+        ? "Allowing ingress from all IPv4/IPv6 addresses on sensitive, all-protocol, or unspecified ports exposes services directly to internet scanners."
+        : "Public web/service ingress is open to the internet. Confirm this port is intentionally exposed.",
+      suggestedFix: sensitive
+        ? "Restrict CIDR to specific office/VPN IPs or use a private bastion/SSM Session Manager."
+        : "Confirm public exposure is intentional and protected by TLS/WAF/rate limiting.",
+      autoFixable: false,
+      fieldPath: "rawPayload",
+    });
+  };
 
   while (stack.length > 0) {
     const cur = stack.pop()!;
-    const { node, depth } = cur;
+    const { node, depth, sgCtx, inDriveList } = cur;
     if (depth > MAX_WALK_DEPTH) {
       limitExceeded = true;
       continue;
@@ -320,13 +517,38 @@ function scanCloudAndAcl(
     if (Array.isArray(node)) {
       for (let i = node.length - 1; i >= 0; i -= 1) {
         if (node[i] && typeof node[i] === "object") {
-          stack.push({ node: node[i], depth: depth + 1 });
+          stack.push({ node: node[i], depth: depth + 1, sgCtx, inDriveList });
         }
       }
       continue;
     }
 
     const obj = node as Record<string, unknown>;
+
+    // Flag paginated / incomplete Google Drive exports
+    if (
+      !incompleteExportFlagged &&
+      ((typeof obj.nextPageToken === "string" && obj.nextPageToken.trim().length > 0) ||
+        obj.incompleteSearch === true)
+    ) {
+      incompleteExportFlagged = true;
+      recognized = true;
+      findings.push({
+        id: "sh-drive-incomplete",
+        workflow: "share",
+        ruleId: "SHARE_DRIVE_INCOMPLETE_EXPORT",
+        severity: "warn",
+        title: "Google Drive export is incomplete (paginated or truncated)",
+        evidence:
+          typeof obj.nextPageToken === "string" && obj.nextPageToken.trim()
+            ? "nextPageToken present"
+            : "incompleteSearch=true",
+        explanation: "Additional Drive files/permissions are outside this pasted page, so uninspected items may still be public.",
+        suggestedFix: "Export all pages (follow nextPageToken) before treating the audit as complete.",
+        autoFixable: false,
+        fieldPath: "rawPayload",
+      });
+    }
 
     // Recursively parse double-encoded AWS Policy JSON strings (e.g., aws s3api get-bucket-policy)
     for (const pk of ["Policy", "PolicyDocument", "AssumeRolePolicyDocument"]) {
@@ -344,10 +566,22 @@ function scanCloudAndAcl(
       }
     }
 
-    // Google Drive item / permissionList discovery (including nested audit.files[])
+    // Google Drive item / permissionList discovery (including nested audit.files[], non-array permissions, and Drive file lists!)
     const hasPermsArr = Array.isArray(obj.permissions);
     const hasDriveKind = typeof obj.kind === "string" && /^drive#/i.test(obj.kind);
-    if (hasPermsArr || (hasDriveKind && hasPermsArr)) {
+    const hasInvalidPermsProp = "permissions" in obj && !hasPermsArr;
+    const isDriveFileKind = hasDriveKind && /^drive#file$/i.test(String(obj.kind));
+    const looksLikeDriveFileWithoutPerms =
+      !hasPermsArr &&
+      (hasInvalidPermsProp ||
+        isDriveFileKind ||
+        (typeof obj.mimeType === "string" && typeof obj.name === "string") ||
+        (inDriveList && typeof obj.id === "string" && typeof obj.name === "string") ||
+        (typeof obj.id === "string" &&
+          typeof obj.name === "string" &&
+          ("permissionIds" in obj || "shared" in obj || "webViewLink" in obj)));
+
+    if (hasPermsArr) {
       recognized = true;
       const hasExplicitName = typeof obj.name === "string" && obj.name.trim().length > 0;
       const dItem: DriveItem = {
@@ -355,12 +589,26 @@ function scanCloudAndAcl(
         name: hasExplicitName ? (obj.name as string) : "unnamed-item",
         hasExplicitName,
         mimeType: typeof obj.mimeType === "string" ? obj.mimeType : "",
-        permissions: (obj.permissions as DrivePerm[]).filter((p) => p && typeof p === "object"),
+        permissions: obj.permissions as unknown[],
       };
       evaluateDriveItem(dItem, driveCount, allowlist, findings);
       driveCount += 1;
-    } else if (typeof obj.mimeType === "string" && typeof obj.name === "string") {
+    } else if (looksLikeDriveFileWithoutPerms) {
       recognized = true;
+      const safeName = redactSensitiveText(stripZeroWidth(String(obj.name))).redacted;
+      const safeId = safeCliToken(typeof obj.id === "string" ? obj.id : undefined, "unknown-id");
+      findings.push({
+        id: `sh-perm-missing-${driveCount}`,
+        workflow: "share",
+        ruleId: "SHARE_PERMISSIONS_MISSING",
+        severity: "warn",
+        title: `Drive permissions missing for ${safeName}`,
+        evidence: `${safeName} (${safeId}): permissions field omitted`,
+        explanation: "Reading a file name/metadata alone cannot verify who has access — permissions were not included in this Drive JSON.",
+        suggestedFix: "Include permissions when exporting (e.g., fields=files(id,name,mimeType,permissions)) or check sharing directly in Google Drive.",
+        autoFixable: false,
+        fieldPath: `files[${driveCount}].permissions`,
+      });
       driveCount += 1;
     }
 
@@ -376,39 +624,63 @@ function scanCloudAndAcl(
       "visibility" in obj ||
       "publicAccess" in obj ||
       "CidrIp" in obj ||
+      "CidrIpv4" in obj ||
       "CidrIpv6" in obj ||
-      "cidr_blocks" in obj
+      "cidr_blocks" in obj ||
+      "ipv6_cidr_blocks" in obj ||
+      "IpPermissions" in obj ||
+      "IpPermissionsEgress" in obj ||
+      "SecurityGroupRules" in obj
     ) {
       recognized = true;
     }
 
-    // Security Group / Firewall open-internet ingress checks (0.0.0.0/0, ::/0)
-    const cidr =
-      typeof obj.CidrIp === "string"
-        ? obj.CidrIp
-        : typeof obj.CidrIpv6 === "string"
-          ? obj.CidrIpv6
-          : "";
-    if (cidr === "0.0.0.0/0" || cidr === "::/0") {
-      const fromPort = typeof obj.FromPort === "number" ? obj.FromPort : undefined;
-      const toPort = typeof obj.ToPort === "number" ? obj.ToPort : fromPort;
-      const sensitive =
-        fromPort === undefined ||
-        fromPort === -1 ||
-        [...SENSITIVE_PORTS].some((p) => fromPort <= p && (toPort ?? fromPort) >= p);
-      aclSeq += 1;
-      findings.push({
-        id: `sh-sg-open-${aclSeq}`,
-        workflow: "share",
-        ruleId: "SHARE_CLOUD_PUBLIC_EXPOSURE",
-        severity: sensitive ? "block" : "warn",
-        title: `Open internet ingress (${cidr})${fromPort !== undefined ? ` port ${fromPort}${toPort && toPort !== fromPort ? `-${toPort}` : ""}` : ""}`,
-        evidence: `cidr=${cidr}${fromPort !== undefined ? ` port=${fromPort}` : ""}`,
-        explanation: "Allowing ingress from all IPv4/IPv6 addresses exposes services (especially SSH/RDP/DB ports) to internet scanners.",
-        suggestedFix: "Restrict CIDR to specific office/VPN IPs or use a private bastion/SSM Session Manager.",
-        autoFixable: false,
-        fieldPath: "rawPayload",
-      });
+    // Derive Security Group context from this node (propagated downward to IpRanges / Ipv6Ranges / cidr_blocks)
+    const localFromPort =
+      typeof obj.FromPort === "number" && Number.isFinite(obj.FromPort)
+        ? obj.FromPort
+        : typeof obj.from_port === "number" && Number.isFinite(obj.from_port)
+          ? obj.from_port
+          : sgCtx?.fromPort;
+    const localToPort =
+      typeof obj.ToPort === "number" && Number.isFinite(obj.ToPort)
+        ? obj.ToPort
+        : typeof obj.to_port === "number" && Number.isFinite(obj.to_port)
+          ? obj.to_port
+          : sgCtx?.toPort;
+    const localProto =
+      typeof obj.IpProtocol === "string" || typeof obj.IpProtocol === "number"
+        ? String(obj.IpProtocol)
+        : typeof obj.protocol === "string" || typeof obj.protocol === "number"
+          ? String(obj.protocol)
+          : sgCtx?.ipProtocol;
+    const localDir: "ingress" | "egress" | undefined =
+      obj.type === "egress" || obj.IsEgress === true
+        ? "egress"
+        : obj.type === "ingress" || obj.IsEgress === false
+          ? "ingress"
+          : sgCtx?.direction;
+    const nextSgCtx: SgCtx | undefined =
+      sgCtx || localDir !== undefined || localFromPort !== undefined || localToPort !== undefined || localProto !== undefined
+        ? { direction: localDir, fromPort: localFromPort, toPort: localToPort, ipProtocol: localProto }
+        : undefined;
+
+    // Security Group / Firewall open-internet checks (0.0.0.0/0, ::/0, expanded zero IPv6) preserving ALL sibling CIDR keys
+    for (const ck of ["CidrIp", "CidrIpv4", "CidrIpv6"] as const) {
+      const val = typeof obj[ck] === "string" ? (obj[ck] as string) : "";
+      if (val && isOpenInternetCidr(val)) {
+        emitSgFinding(val.trim(), nextSgCtx);
+      }
+    }
+    for (const arrKey of ["cidr_blocks", "ipv6_cidr_blocks"]) {
+      const val = obj[arrKey];
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          if (typeof item === "string" && isOpenInternetCidr(item)) {
+            emitSgFinding(item.trim(), nextSgCtx);
+          }
+        }
+      }
     }
 
     // AWS S3 / IAM Policy Statement checks
@@ -420,17 +692,13 @@ function scanCloudAndAcl(
       const hasNotResource = "NotResource" in obj;
       const principal = obj.Principal;
       const isWildcardPrincipal =
-        principal === "*" ||
-        (Array.isArray(principal) && principal.includes("*")) ||
-        (principal &&
-          typeof principal === "object" &&
-          !Array.isArray(principal) &&
-          Object.values(principal as Record<string, unknown>).some(
-            (v) =>
-              v === "*" ||
-              (typeof v === "string" && /^arn:aws:iam::\*:root$/i.test(v)) ||
-              (Array.isArray(v) && v.includes("*")),
-          ));
+        isWildcardPrincipalVal(principal) ||
+        Boolean(
+          principal &&
+            typeof principal === "object" &&
+            !Array.isArray(principal) &&
+            Object.values(principal as Record<string, unknown>).some(isWildcardPrincipalVal),
+        );
 
       if (hasNotPrincipal) {
         aclSeq += 1;
@@ -563,9 +831,17 @@ function scanCloudAndAcl(
       });
     }
 
-    for (const v of Object.values(obj)) {
+    const objLooksLikeDriveList = hasDriveKind && /^drive#fileList$/i.test(String(obj.kind));
+    for (const [k, v] of Object.entries(obj)) {
       if (v && typeof v === "object") {
-        stack.push({ node: v, depth: depth + 1 });
+        let childCtx = nextSgCtx;
+        if (k === "IpPermissions" || k === "ingress") {
+          childCtx = { direction: "ingress" };
+        } else if (k === "IpPermissionsEgress" || k === "egress") {
+          childCtx = { direction: "egress" };
+        }
+        const childInDriveList = (k === "files" && (objLooksLikeDriveList || Array.isArray(v))) || (k === "items" && objLooksLikeDriveList);
+        stack.push({ node: v, depth: depth + 1, sgCtx: childCtx, inDriveList: childInDriveList });
       }
     }
   }
@@ -593,7 +869,7 @@ export function evaluateShareGate(rawInput: ShareGateInput, nowIso?: string): Gu
       title: "Empty share/permission input — nothing to inspect",
       evidence: "rawPayload is empty",
       explanation: "Running a check on an empty payload cannot confirm whether any file or bucket is private.",
-      suggestedFix: "Paste Google Drive permissions JSON, an AWS S3/IAM policy JSON, or click Load realistic incident example.",
+      suggestedFix: "Paste Google Drive permissions JSON, an AWS S3/IAM policy JSON, or click Try synthetic incident.",
       autoFixable: false,
       fieldPath: "rawPayload",
     });
@@ -605,7 +881,7 @@ export function evaluateShareGate(rawInput: ShareGateInput, nowIso?: string): Gu
       uninspectedNotice,
       checkedAt,
       inputSha256,
-      engineMode: "deterministic-offline ($0)",
+      engineMode: "server-in-memory-rules (no AI API fee)",
       scopeNotice: SCOPE_BOUNDARY_NOTICE,
     };
   }
@@ -651,7 +927,13 @@ export function evaluateShareGate(rawInput: ShareGateInput, nowIso?: string): Gu
   }
 
   // 3. Secrets / obfuscated tokens / PII / confidential markers in rawPayload AND allowPublicFilenames
-  const combinedText = `${input.rawPayload}\n${input.allowPublicFilenames ?? ""}`;
+  // Rename ONLY the Drive pagination key before scanning so cursor strings don't trigger generic *Token false positives,
+  // while NEVER suppressing real secrets that happen to share the same value (prefixed/encoded secrets are still scanned).
+  const scanPayload =
+    scan.driveCount > 0 || scan.recognized
+      ? input.rawPayload.replace(/"nextPageToken"(\s*:\s*"[^"\r\n]{1,512}")/g, '"nextPageCursor"$1')
+      : input.rawPayload;
+  const combinedText = `${scanPayload}\n${input.allowPublicFilenames ?? ""}`;
   const sens = detectSensitiveItems(combinedText);
   let secretSeq = 0;
   for (const hit of sens) {
@@ -829,7 +1111,7 @@ export function evaluateShareGate(rawInput: ShareGateInput, nowIso?: string): Gu
     uninspectedNotice,
     checkedAt,
     inputSha256,
-    engineMode: "deterministic-offline ($0)",
+    engineMode: "server-in-memory-rules (no AI API fee)",
     scopeNotice: SCOPE_BOUNDARY_NOTICE,
   };
 }

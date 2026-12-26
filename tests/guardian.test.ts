@@ -125,7 +125,13 @@ test("submission preset catches duplicate ID, angle brackets, missing hashtag, d
   assert.ok(ruleIds.has("SUBMISSION_CREDIT_EXPIRY_CONFLICT"));
   assert.ok(ruleIds.has("SUBMISSION_NO_OSI_LICENSE"));
   assert.equal(/[<>]/.test(rep.redactedOrFixedPayload), false);
-  assert.ok(rep.redactedOrFixedPayload.includes("#AWSAmplifyCompetition"));
+  assert.ok(rep.redactedOrFixedPayload.includes("#CityDataJam"));
+  const presetJson = JSON.stringify(SUBMISSION_PRESET);
+  const reportJson = JSON.stringify(rep);
+  assert.equal(presetJson.includes("AWS Amplify Your Ideas"), false);
+  assert.equal(presetJson.includes("Before You Send"), false);
+  assert.equal(reportJson.includes("AWS Amplify Your Ideas"), false);
+  assert.equal(reportJson.includes("Before You Send"), false);
 });
 
 test("submission gate blocks duplicate competition unique ID even when display name differs", () => {
@@ -138,6 +144,7 @@ test("submission gate blocks duplicate competition unique ID even when display n
     maxEntriesPerPerson: 1,
     youtubeTitle: "Clean Title",
     youtubeDescription: "#AWSAmplifyCompetition Clean description",
+    requiredHashtag: "#AWSAmplifyCompetition",
     videoDurationSec: 120,
     freeCreditExpiryIso: "2027-03-01T00:00:00Z",
     hasLicense: true,
@@ -238,7 +245,7 @@ test("adversarial value-mutation tests: single-field tamper revokes approval acr
     scopeBoundaryAck: true,
   });
   assert.equal(verifyApproval(subRep, subApp).ok, true);
-  const subMutated = evaluateSubmissionGate({ ...SUBMISSION_PRESET, competitionId: "f6996585-e410-3e91-911c-cffaf779e7af" });
+  const subMutated = evaluateSubmissionGate({ ...SUBMISSION_PRESET, competitionId: "https://citydatajam.example/2028" });
   const subMutRes = verifyApproval(subMutated, subApp);
   assert.equal(subMutRes.ok, false);
   if (!subMutRes.ok) assert.equal(subMutRes.code, "ERR_INPUT_MUTATED");
@@ -1729,10 +1736,10 @@ test("audit R5-1: ShareGate English word boundaries (taxi.png vs tax_2026.pdf) a
     assert.ok(rep.findings.some((f) => f.ruleId === "SHARE_PUBLIC_SENSITIVE_OR_FOLDER"));
   }
 
-  // id-only anyoneWithLink (type omitted) must be treated as public link
+  // id-only anyoneWithLink (type & role omitted) must be treated as public link -> REVIEW (never CLEAR)
   const idOnlyNotes = mkDrive("notes.pdf", { id: "anyoneWithLink" });
   assert.equal(idOnlyNotes.gateDecision, "REVIEW", "id-only anyoneWithLink notes.pdf must be REVIEW");
-  assert.ok(idOnlyNotes.findings.some((f) => f.ruleId === "SHARE_PUBLIC_LINK_UNALLOWLISTED"));
+  assert.ok(idOnlyNotes.findings.some((f) => f.ruleId === "SHARE_PERMISSION_INCOMPLETE" && f.evidence.includes("anyoneWithLink(by-id)")));
 
   const idOnlyContract = mkDrive("contract.pdf", { id: "anyoneWithLink" });
   assert.equal(idOnlyContract.gateDecision, "HOLD", "id-only anyoneWithLink contract.pdf must be HOLD");
@@ -1802,4 +1809,466 @@ test("audit R5-2: final prose password/Korean/OTP fixes + hyphenated-prose & Tit
     const rep = mkEmail(body);
     assert.equal(rep.gateDecision, "CLEAR", `R5 false positive on ${label} (got ${rep.gateDecision}: ${rep.findings.map((f) => f.ruleId + ":" + f.title).join(",")})`);
   }
+});
+
+test("audit R5-3: missing deadlineIso never returns CLEAR and server clock overrides backdated user nowIso", async () => {
+  const cleanSub = {
+    competitionName: "Open Test Jam",
+    competitionId: "open-test-jam-2027",
+    existingSubmissions: "",
+    existingSubmissionIds: "",
+    maxEntriesPerPerson: 1,
+    nowIso: "",
+    buildWindowStartIso: "2026-12-01T00:00:00Z",
+    deadlineIso: "2027-06-15T16:59:00+09:00",
+    preKickoffCodeRule: "allowed" as const,
+    candidateCommitCountBeforeKickoff: 0,
+    youtubeTitle: "Clean Demo",
+    youtubeDescription: "#OpenTest ok",
+    requiredHashtag: "#OpenTest",
+    hashtagAtStart: true,
+    videoDurationSec: 90,
+    maxVideoSec: 180,
+    freeCreditExpiryIso: "",
+    judgingEndIso: "",
+    hasLicense: true,
+  };
+
+  // 1) Missing deadlineIso must NEVER return CLEAR (must be REVIEW with SUBMISSION_MISSING_DEADLINE)
+  const missingDl = evaluateSubmissionGate({ ...cleanSub, deadlineIso: "" }, "2026-12-27T00:00:00Z");
+  assert.equal(missingDl.gateDecision, "REVIEW", `Missing deadlineIso must be REVIEW, got ${missingDl.gateDecision}`);
+  assert.ok(missingDl.findings.some((f) => f.ruleId === "SUBMISSION_MISSING_DEADLINE"));
+
+  // 2) Closed competition with spoofed past nowIso evaluated against real server clock -> HOLD + clock-backdated warning
+  const spoofedClosed = evaluateSubmissionGate(
+    { ...cleanSub, deadlineIso: "2025-01-01T00:00:00Z", nowIso: "2020-01-01T00:00:00Z" },
+    "2026-12-27T00:00:00Z",
+  );
+  assert.equal(spoofedClosed.gateDecision, "HOLD", `Closed deadline with backdated nowIso must be HOLD, got ${spoofedClosed.gateDecision}`);
+  assert.ok(spoofedClosed.findings.some((f) => f.ruleId === "SUBMISSION_DEADLINE_PASSED"));
+  assert.ok(spoofedClosed.findings.some((f) => f.ruleId === "SUBMISSION_CLOCK_BACKDATED"));
+
+  // 3) Future competition with spoofed past nowIso -> REVIEW (clock-backdated), blank nowIso -> CLEAR
+  const spoofedFuture = evaluateSubmissionGate(
+    { ...cleanSub, nowIso: "2020-01-01T00:00:00Z" },
+    "2026-12-27T00:00:00Z",
+  );
+  assert.equal(spoofedFuture.gateDecision, "REVIEW", `Backdated nowIso on future deadline must be REVIEW, got ${spoofedFuture.gateDecision}`);
+  assert.ok(spoofedFuture.findings.some((f) => f.ruleId === "SUBMISSION_CLOCK_BACKDATED"));
+  assert.equal(evaluateSubmissionGate(cleanSub, "2026-12-27T00:00:00Z").gateDecision, "CLEAR");
+
+  // 4) executeWithGuard without explicit nowIso must default to real server time (not trust client past nowIso)
+  const spoofedPayload = { ...cleanSub, deadlineIso: "2025-01-01T00:00:00Z", nowIso: "2020-01-01T00:00:00Z" };
+  const clientSelfRep = evaluateSubmissionGate(spoofedPayload); // offline spoofed CLEAR
+  const spoofedApp = createApproval(clientSelfRep, {
+    acknowledgedFindingIds: [],
+    appliedAutoFix: false,
+    reviewerNote: "",
+    scopeBoundaryAck: true,
+    approvedAt: new Date().toISOString(),
+  });
+  let sinkCalled = false;
+  const execOut = executeWithGuard(
+    { workflow: "submission", payload: spoofedPayload },
+    spoofedApp,
+    () => {
+      sinkCalled = true;
+      return "should-not-execute";
+    },
+  );
+  assert.equal(sinkCalled, false, "executeWithGuard must NOT execute when real server time shows deadline passed");
+  assert.equal(execOut.report.gateDecision, "HOLD");
+  assert.ok(execOut.report.findings.some((f) => f.ruleId === "SUBMISSION_DEADLINE_PASSED"));
+  assert.equal(execOut.httpStatus, 403);
+
+  // 5) Route handlers must explicitly pass serverNowIso (new Date().toISOString())
+  const { readFileSync } = await import("node:fs");
+  const routeSrc = readFileSync(new URL("../app/api/guardian/route.ts", import.meta.url), "utf8");
+  const execSrc = readFileSync(new URL("../app/api/guardian/execute/route.ts", import.meta.url), "utf8");
+  assert.ok(routeSrc.includes("serverNowIso"), "app/api/guardian/route.ts must enforce serverNowIso");
+  assert.ok(routeSrc.includes("evaluateSubmissionGate(payload, serverNowIso)"), "route.ts must pass serverNowIso to evaluateSubmissionGate");
+  assert.ok(execSrc.includes("serverNowIso"), "app/api/guardian/execute/route.ts must enforce serverNowIso");
+});
+
+// --- R6 Independent Audit PoC Tests (added BEFORE patching) ---
+
+test("audit R6-P0-A: missing/empty/incomplete Drive permissions and unknown public roles never return CLEAR; nextPageToken flags REVIEW", () => {
+  const evalShare = (rawObj: unknown, allowPublicFilenames = "") =>
+    evaluateShareGate(
+      { rawPayload: JSON.stringify(rawObj), creditExpiryIso: "", judgingEndIso: "", allowPublicFilenames },
+      "2026-12-27T00:00:00Z",
+    );
+
+  // Missing permissions field
+  const noPerm = evalShare({ files: [{ id: "demo-id", name: "budget.pdf", mimeType: "application/pdf" }] });
+  assert.equal(noPerm.gateDecision, "REVIEW", `missing permissions must be REVIEW, got ${noPerm.gateDecision}`);
+  assert.ok(noPerm.findings.some((f) => f.ruleId === "SHARE_PERMISSIONS_MISSING"));
+
+  // Empty permissions array
+  const emptyPerm = evalShare({ files: [{ id: "demo-id", name: "budget.pdf", mimeType: "application/pdf", permissions: [] }] });
+  assert.equal(emptyPerm.gateDecision, "REVIEW", `empty permissions must be REVIEW, got ${emptyPerm.gateDecision}`);
+  assert.ok(emptyPerm.findings.some((f) => f.ruleId === "SHARE_PERMISSIONS_MISSING"));
+
+  // Empty permission object
+  const emptyObjPerm = evalShare({ files: [{ id: "demo-id", name: "budget.pdf", mimeType: "application/pdf", permissions: [{}] }] });
+  assert.equal(emptyObjPerm.gateDecision, "REVIEW", `empty permission object must be REVIEW, got ${emptyObjPerm.gateDecision}`);
+  assert.ok(emptyObjPerm.findings.some((f) => f.ruleId === "SHARE_PERMISSION_INCOMPLETE"));
+
+  // Unknown role on anyone even when allowlisted -> must NEVER be CLEAR
+  const unknownRole = evalShare(
+    { items: [{ id: "pub-1", name: "public.pdf", mimeType: "application/pdf", permissions: [{ id: "p1", type: "anyone", role: "unknownRole" }] }] },
+    "public.pdf",
+  );
+  assert.notEqual(unknownRole.gateDecision, "CLEAR", "unknown public role must NEVER be cleared by allowlist");
+
+  // Unknown permission type & null entry
+  const unknownType = evalShare({ items: [{ id: "t1", name: "doc.pdf", mimeType: "application/pdf", permissions: [{ type: "unknownType", role: "reader" }] }] });
+  assert.equal(unknownType.gateDecision, "REVIEW", "unknown permission type must be REVIEW");
+  const nullEntry = evalShare({ items: [{ id: "n1", name: "doc.pdf", mimeType: "application/pdf", permissions: [null] }] });
+  assert.equal(nullEntry.gateDecision, "REVIEW", "null permission entry must be REVIEW");
+
+  // Truncated Drive export (nextPageToken / incompleteSearch)
+  const paginated = evalShare({
+    nextPageToken: "page-2",
+    files: [{ id: "ok1", name: "budget.pdf", mimeType: "application/pdf", permissions: [{ type: "user", role: "owner" }] }],
+  });
+  assert.equal(paginated.gateDecision, "REVIEW", "nextPageToken must flag REVIEW");
+  assert.ok(paginated.findings.some((f) => f.ruleId === "SHARE_DRIVE_INCOMPLETE_EXPORT"));
+
+  // Normal controls MUST stay CLEAR
+  const ownerOk = evalShare({ files: [{ id: "ok1", name: "budget.pdf", mimeType: "application/pdf", permissions: [{ type: "user", role: "owner" }] }] });
+  assert.equal(ownerOk.gateDecision, "CLEAR", "owner-only file must stay CLEAR");
+  const pubAllowOk = evalShare(
+    { items: [{ id: "ok2", name: "public.pdf", mimeType: "application/pdf", permissions: [{ type: "anyone", role: "reader" }] }] },
+    "public.pdf",
+  );
+  assert.equal(pubAllowOk.gateDecision, "CLEAR", "allowlisted public reader file must stay CLEAR");
+});
+
+test("audit R6-P0-B: stale approval after deadline passes is rejected by executeWithGuard without invoking sink", () => {
+  const payload = {
+    competitionName: "Deadline Window Jam",
+    competitionId: "deadline-window-jam-2026",
+    existingSubmissions: "",
+    existingSubmissionIds: "",
+    maxEntriesPerPerson: 1,
+    nowIso: "",
+    buildWindowStartIso: "2026-12-01T00:00:00Z",
+    deadlineIso: "2026-12-27T00:05:00Z",
+    preKickoffCodeRule: "allowed" as const,
+    candidateCommitCountBeforeKickoff: 0,
+    youtubeTitle: "Clean Demo",
+    youtubeDescription: "#WindowJam demo",
+    requiredHashtag: "#WindowJam",
+    hashtagAtStart: true,
+    videoDurationSec: 90,
+    maxVideoSec: 180,
+    freeCreditExpiryIso: "",
+    judgingEndIso: "",
+    hasLicense: true,
+  };
+  const r1 = evaluateSubmissionGate(payload, "2026-12-27T00:00:00Z");
+  assert.equal(r1.gateDecision, "REVIEW"); // <= 6h imminent warning, 0 block findings
+  assert.equal(r1.findings.filter((f) => f.severity === "block").length, 0);
+  const app = createApproval(r1, {
+    acknowledgedFindingIds: [],
+    appliedAutoFix: false,
+    reviewerNote: "",
+    scopeBoundaryAck: true,
+    approvedAt: "2026-12-27T00:00:00Z",
+  });
+  let sinkCalled = false;
+  const out = executeWithGuard(
+    { workflow: "submission", payload },
+    app,
+    () => {
+      sinkCalled = true;
+      return "should-not-run";
+    },
+    "2026-12-27T00:06:00Z",
+  );
+  assert.equal(sinkCalled, false);
+  assert.equal(out.httpStatus, 403);
+  assert.equal(out.result.executed, false);
+  assert.equal(out.result.code, "ERR_UNACKNOWLEDGED_BLOCK");
+  assert.ok(out.report.findings.some((f) => f.ruleId === "SUBMISSION_DEADLINE_PASSED"));
+});
+
+test("audit R6-P0-C: serverToken enforces now >= exp expiry boundary and fails closed on replay-map saturation without evicting unexpired jtis", async () => {
+  const tokMod = (await import("../lib/guardian/serverToken.ts")) as Record<string, unknown>;
+  const issue = tokMod.issueServerCheckToken as (w: "email" | "share" | "submission", h: string, nowMs?: number, ttlMs?: number) => string;
+  const verify = tokMod.verifyServerCheckToken as (t: string | undefined, w: "email" | "share" | "submission", h: string, nowMs?: number) => { ok: boolean; code?: string };
+  const consume = tokMod.consumeServerCheckToken as (t: string | undefined, w: "email" | "share" | "submission", h: string, nowMs?: number) => { ok: boolean; code?: string };
+  const reset = tokMod._resetUsedJtiForTests as (() => void) | undefined;
+  assert.equal(typeof reset, "function", "_resetUsedJtiForTests must be exported");
+
+  const h = "c".repeat(64);
+  reset!();
+  try {
+    // Exact boundary test: iat=1000, ttl=1000 -> exp=2000
+    const tok = issue("email", h, 1000, 1000);
+    assert.equal(consume(tok, "email", h, 1999).ok, true, "t=exp-1 first consume must succeed");
+    assert.equal(consume(tok, "email", h, 1999).code, "ERR_TOKEN_REPLAYED", "t=exp-1 replay must fail");
+    assert.equal(verify(tok, "email", h, 2000).code, "ERR_APPROVAL_EXPIRED", "t=exp verify must fail");
+    assert.equal(consume(tok, "email", h, 2000).code, "ERR_APPROVAL_EXPIRED", "t=exp consume must fail");
+    assert.equal(consume(tok, "email", h, 2001).code, "ERR_APPROVAL_EXPIRED", "t=exp+1 consume must fail");
+
+    // Replay-map saturation test: never evict unexpired jtis!
+    const prevCap = process.env.GUARDIAN_MAX_USED_JTI;
+    process.env.GUARDIAN_MAX_USED_JTI = "5";
+    reset!();
+    try {
+      const issued: string[] = [];
+      for (let i = 0; i < 5; i += 1) {
+        const t = issue("email", h, 1000, 60_000);
+        issued.push(t);
+        assert.equal(consume(t, "email", h, 1000).ok, true, `slot ${i + 1}/5 must succeed`);
+      }
+      const overflow = issue("email", h, 1000, 60_000);
+      const ovRes = consume(overflow, "email", h, 1001);
+      assert.equal(ovRes.ok, false, "6th unexpired consume must fail closed");
+      assert.equal(ovRes.code, "ERR_TOKEN_STORE_SATURATED");
+
+      // Token #1 is still unexpired at t=1002 and MUST still be rejected as replayed
+      assert.equal(consume(issued[0], "email", h, 1002).code, "ERR_TOKEN_REPLAYED", "unexpired jti must never be evicted");
+
+      // After expiry (t=62_000), expired entries are pruned and fresh token succeeds
+      const afterExp = issue("email", h, 62_000, 60_000);
+      assert.equal(consume(afterExp, "email", h, 62_000).ok, true, "after expiry, store must accept new token");
+    } finally {
+      if (prevCap === undefined) delete process.env.GUARDIAN_MAX_USED_JTI;
+      else process.env.GUARDIAN_MAX_USED_JTI = prevCap;
+      reset!();
+    }
+  } finally {
+    reset!();
+  }
+});
+
+test("audit R6-P1-D: AWS Principal '*' with wildcard/StringLike/NotEquals/variable Condition stays HOLD; exact concrete Condition returns REVIEW", () => {
+  const evalPolicy = (cond: unknown) =>
+    evaluateShareGate(
+      {
+        rawPayload: JSON.stringify({
+          Version: "2012-10-17",
+          Statement: [{ Effect: "Allow", Principal: "*", Action: "s3:GetObject", Resource: "arn:aws:s3:::example-bucket/*", Condition: cond }],
+        }),
+        creditExpiryIso: "",
+        judgingEndIso: "",
+      },
+      "2026-12-27T00:00:00Z",
+    );
+
+  const mustHold: Array<[string, unknown]> = [
+    ["StringLike *", { StringLike: { "aws:SourceArn": "*" } }],
+    ["StringLike wildcard arn", { StringLike: { "aws:SourceArn": "arn:aws:s3:::example/*" } }],
+    ["StringNotEquals", { StringNotEquals: { "aws:SourceAccount": "999999999999" } }],
+    ["StringEqualsIfExists", { StringEqualsIfExists: { "aws:SourceAccount": "123456789012" } }],
+    ["Policy variable", { StringEquals: { "aws:SourceArn": "${aws:username}" } }],
+    ["Mixed array with wildcard", { StringEquals: { "aws:SourceAccount": ["123456789012", "*"] } }],
+  ];
+  for (const [label, cond] of mustHold) {
+    assert.equal(evalPolicy(cond).gateDecision, "HOLD", `AWS Condition ${label} must stay HOLD`);
+  }
+
+  const mustReview: Array<[string, unknown]> = [
+    ["Exact SourceAccount", { StringEquals: { "aws:SourceAccount": "123456789012" } }],
+    ["Exact ArnEquals CloudFront", { ArnEquals: { "aws:SourceArn": "arn:aws:cloudfront::123456789012:distribution/EDFDVBD6EXAMPLE" } }],
+  ];
+  for (const [label, cond] of mustReview) {
+    const rep = evalPolicy(cond);
+    assert.equal(rep.gateDecision, "REVIEW", `AWS Condition ${label} must be REVIEW, got ${rep.gateDecision}`);
+  }
+});
+
+test("audit R6-P1-E & P1-F: SG parent port/direction (443 REVIEW, 22/all-proto HOLD, egress not ingress) and IPv6 clientIp parsing + streaming 128 KiB limit", async () => {
+  const evalSg = (sg: unknown) =>
+    evaluateShareGate({ rawPayload: JSON.stringify(sg), creditExpiryIso: "", judgingEndIso: "" }, "2026-12-27T00:00:00Z");
+
+  // Nested TCP 443 ingress -> REVIEW (not HOLD), evidence mentions direction=ingress and port=443
+  const sg443 = evalSg({
+    SecurityGroups: [{ IpPermissions: [{ IpProtocol: "tcp", FromPort: 443, ToPort: 443, IpRanges: [{ CidrIp: "0.0.0.0/0" }] }] }],
+  });
+  assert.equal(sg443.gateDecision, "REVIEW", `public TCP 443 ingress must be REVIEW, got ${sg443.gateDecision}`);
+  assert.ok(sg443.findings.some((f) => f.evidence.includes("direction=ingress") && f.evidence.includes("port=443")));
+
+  // Nested TCP 22 (IPv4 & IPv6), range 20-25 spanning 22, all-protocol -1, missing port -> HOLD
+  for (const [label, sg] of [
+    ["SSH IPv4", { SecurityGroups: [{ IpPermissions: [{ IpProtocol: "tcp", FromPort: 22, ToPort: 22, IpRanges: [{ CidrIp: "0.0.0.0/0" }] }] }] }],
+    ["SSH IPv6", { SecurityGroups: [{ IpPermissions: [{ IpProtocol: "tcp", FromPort: 22, ToPort: 22, Ipv6Ranges: [{ CidrIpv6: "::/0" }] }] }] }],
+    ["Range 20-25", { SecurityGroups: [{ IpPermissions: [{ IpProtocol: "tcp", FromPort: 20, ToPort: 25, IpRanges: [{ CidrIp: "0.0.0.0/0" }] }] }] }],
+    ["All proto -1", { SecurityGroups: [{ IpPermissions: [{ IpProtocol: "-1", IpRanges: [{ CidrIp: "0.0.0.0/0" }] }] }] }],
+    ["Missing port", { SecurityGroups: [{ IpPermissions: [{ IpProtocol: "tcp", IpRanges: [{ CidrIp: "0.0.0.0/0" }] }] }] }],
+  ] as Array<[string, unknown]>) {
+    assert.equal(evalSg(sg).gateDecision, "HOLD", `SG ${label} must be HOLD`);
+  }
+
+  // Egress all-protocol -> REVIEW (SHARE_CLOUD_OPEN_EGRESS), never labeled "ingress"
+  const sgEgress = evalSg({
+    SecurityGroups: [{ IpPermissionsEgress: [{ IpProtocol: "-1", IpRanges: [{ CidrIp: "0.0.0.0/0" }] }] }],
+  });
+  assert.equal(sgEgress.gateDecision, "REVIEW", `SG egress must be REVIEW, got ${sgEgress.gateDecision}`);
+  assert.ok(sgEgress.findings.some((f) => f.ruleId === "SHARE_CLOUD_OPEN_EGRESS"));
+  assert.equal(JSON.stringify(sgEgress.findings).toLowerCase().includes("ingress"), false, "egress finding must not say ingress");
+
+  // IPv6 & port-stripping clientIp tests (with explicit TRUST_CLOUDFRONT_VIEWER_ADDRESS=1)
+  const { clientIp } = await import("../lib/rate-limit.ts");
+  const prevTrust = process.env.TRUST_CLOUDFRONT_VIEWER_ADDRESS;
+  process.env.TRUST_CLOUDFRONT_VIEWER_ADDRESS = "1";
+  try {
+    assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "2001:db8::1234" } })), "2001:db8::1234");
+    assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "[2001:db8::1]:54321" } })), "2001:db8::1");
+    assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "203.0.113.10:54321" } })), "203.0.113.10");
+    assert.equal(
+      clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "2001:0db8:0000:0000:0000:0000:0000:0001:54321" } })),
+      "2001:0db8:0000:0000:0000:0000:0000:0001",
+    );
+    assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "::ffff:192.0.2.1" } })), "192.0.2.1");
+    assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "garbage", "x-forwarded-for": "198.51.100.7" } })), "198.51.100.7");
+    assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "garbage", "x-forwarded-for": "not-an-ip" } })), "local");
+  } finally {
+    if (prevTrust === undefined) delete process.env.TRUST_CLOUDFRONT_VIEWER_ADDRESS;
+    else process.env.TRUST_CLOUDFRONT_VIEWER_ADDRESS = prevTrust;
+  }
+
+  // Route handlers must use streaming getReader() byte limit and Cache-Control: no-store
+  const { readFileSync } = await import("node:fs");
+  const routeSrc = readFileSync(new URL("../app/api/guardian/route.ts", import.meta.url), "utf8");
+  const execSrc = readFileSync(new URL("../app/api/guardian/execute/route.ts", import.meta.url), "utf8");
+  assert.ok(routeSrc.includes("getReader(") && routeSrc.includes("no-store"), "route.ts must stream body cap and set Cache-Control: no-store");
+  assert.ok(execSrc.includes("getReader(") && execSrc.includes("no-store"), "execute/route.ts must stream body cap and set Cache-Control: no-store");
+});
+
+test("audit R6-RT: hostile red-team regressions (nextPageToken collision, non-array permissions, omitted role, empty/NaN clock, gateDecision binding, Principal/Condition/SG/IPv6/Content-Type)", async () => {
+  // A1: nextPageToken collision must NOT suppress a real secret sharing the same value
+  const a1 = evaluateShareGate({
+    rawPayload: JSON.stringify({
+      files: [{ id: "1", name: "ok.txt", permissions: [{ id: "u1", type: "user", role: "owner" }] }],
+      nextPageToken: "MyProdDbSecret99!",
+      AWS_SECRET_ACCESS_KEY: "MyProdDbSecret99!",
+    }),
+    creditExpiryIso: "",
+    judgingEndIso: "",
+  });
+  assert.equal(a1.gateDecision, "HOLD", "A1: real secret matching nextPageToken must still HOLD");
+  assert.ok(a1.findings.some((f) => f.ruleId === "SHARE_SECRET_OR_ENV"));
+
+  // A2: permissions:null, non-array permissions object, and drive#fileList items missing permissions -> REVIEW (never CLEAR)
+  for (const [label, obj] of [
+    ["permissions:null", { files: [{ id: "1", name: "ok.txt", permissions: [{ id: "u1", type: "user", role: "owner" }] }, { id: "2", name: "payroll.xlsx", permissions: null }] }],
+    ["permissions:object", { files: [{ id: "1", name: "ok.txt", permissions: [{ id: "u1", type: "user", role: "owner" }] }, { id: "2", name: "passwords.txt", permissions: { type: "anyone", role: "writer" } }] }],
+    ["drive#fileList missing perms", { kind: "drive#fileList", files: [{ id: "1", name: "ok.txt", permissions: [{ id: "u1", type: "user", role: "owner" }] }, { id: "2", name: "passwords.txt" }] }],
+  ] as Array<[string, unknown]>) {
+    assert.equal(evaluateShareGate({ rawPayload: JSON.stringify(obj), creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "REVIEW", `A2: ${label} must be REVIEW`);
+  }
+
+  // A3: omitted/blank role must NOT bypass allowlist or domain checks
+  assert.equal(
+    evaluateShareGate(
+      { rawPayload: JSON.stringify({ files: [{ id: "1", name: "roadmap.pdf", permissions: [{ id: "anyoneWithLink", type: "anyone" }] }] }), creditExpiryIso: "", judgingEndIso: "", allowPublicFilenames: "roadmap.pdf" },
+    ).gateDecision,
+    "HOLD",
+    "A3: omitted role on public sensitive file must HOLD even if allowlisted",
+  );
+  assert.equal(
+    evaluateShareGate({ rawPayload: JSON.stringify({ files: [{ id: "1", name: "doc.pdf", permissions: [{ id: "d1", type: "domain", role: "" }] }] }), creditExpiryIso: "", judgingEndIso: "" }).gateDecision,
+    "REVIEW",
+    "A3: empty role on domain perm must REVIEW",
+  );
+
+  // B1: empty-string nowIso "" in executeWithGuard & invalid nowIso offline must NOT skip expired deadline
+  const expPayload = {
+    competitionName: "Expired Jam",
+    competitionId: "expired-jam-2020",
+    existingSubmissions: "",
+    existingSubmissionIds: "",
+    maxEntriesPerPerson: 1,
+    nowIso: "",
+    buildWindowStartIso: "2019-12-01T00:00:00Z",
+    deadlineIso: "2020-01-01T00:00:00Z",
+    preKickoffCodeRule: "allowed" as const,
+    candidateCommitCountBeforeKickoff: 0,
+    youtubeTitle: "Old",
+    youtubeDescription: "#Old demo",
+    requiredHashtag: "#Old",
+    hashtagAtStart: true,
+    videoDurationSec: 60,
+    maxVideoSec: 180,
+    freeCreditExpiryIso: "",
+    judgingEndIso: "",
+    hasLicense: true,
+  };
+  const b1Offline = evaluateSubmissionGate({ ...expPayload, nowIso: "not-a-date" });
+  assert.equal(b1Offline.gateDecision, "HOLD", "B1: invalid nowIso must still check expired deadline against real clock");
+
+  const b1App = createApproval(evaluateSubmissionGate(expPayload, "2019-12-15T00:00:00Z"), {
+    acknowledgedFindingIds: [],
+    appliedAutoFix: false,
+    reviewerNote: "",
+    scopeBoundaryAck: true,
+    approvedAt: "2019-12-15T00:00:00Z",
+  });
+  let b1Sink = false;
+  const b1Exec = executeWithGuard({ workflow: "submission", payload: expPayload }, b1App, () => {
+    b1Sink = true;
+    return "no";
+  }, "");
+  assert.equal(b1Sink, false, "B1: empty nowIso must fall back to server clock and block expired deadline");
+  assert.equal(b1Exec.report.gateDecision, "HOLD");
+
+  // B2 & B3 & B4: gateDecision bound into approval receiptSha256 & NaN nowMs rejected
+  const futureSub = { ...expPayload, deadlineIso: "2027-06-15T00:00:00Z" };
+  const clearRep = evaluateSubmissionGate(futureSub, "2027-06-13T23:55:00Z"); // >24h -> CLEAR
+  assert.equal(clearRep.gateDecision, "CLEAR");
+  const clearApp = createApproval(clearRep, { acknowledgedFindingIds: [], appliedAutoFix: false, reviewerNote: "", scopeBoundaryAck: true, approvedAt: "2027-06-13T23:55:00Z" });
+  const reviewRep = evaluateSubmissionGate(futureSub, "2027-06-14T00:05:00Z"); // <24h -> REVIEW
+  assert.equal(reviewRep.gateDecision, "REVIEW");
+  assert.equal(verifyApproval(reviewRep, clearApp).ok, false, "B3: CLEAR approval must be rejected once gate shifts to REVIEW");
+  assert.equal(verifyApproval(clearRep, clearApp, { enforceExpiry: true, nowMs: Number.NaN }).ok, false, "B4: NaN nowMs must fail expiry check");
+
+  // C2: NaN nowMs in serverToken rejected + invalid TTL throws
+  const { issueServerCheckToken, verifyServerCheckToken } = await import("../lib/guardian/serverToken.ts");
+  const tok = issueServerCheckToken("email", "d".repeat(64), 1000, 1000);
+  assert.equal(verifyServerCheckToken(tok, "email", "d".repeat(64), Number.NaN).ok, false, "C2: NaN nowMs must fail token check");
+  assert.throws(() => issueServerCheckToken("email", "d".repeat(64), 1000, -5), RangeError);
+
+  // D1 & D2: Principal arrays/gov partitions & strict SourceArn trailing slash/whitespace
+  for (const [label, pol] of [
+    ["Principal AWS array root*", { Statement: [{ Effect: "Allow", Principal: { AWS: ["arn:aws:iam::*:root"] }, Action: "s3:GetObject", Resource: "arn:aws:s3:::prod/secret.csv" }] }],
+    ["Principal gov root*", { Statement: [{ Effect: "Allow", Principal: { AWS: "arn:aws-us-gov:iam::*:root" }, Action: "s3:GetObject", Resource: "arn:aws-us-gov:s3:::prod/secret.csv" }] }],
+    ["SourceArn trailing slash", { Statement: [{ Effect: "Allow", Principal: "*", Action: "s3:GetObject", Resource: "arn:aws:s3:::prod/*", Condition: { StringEquals: { "aws:SourceArn": "arn:aws:s3::123456789012:/" } } }] }],
+    ["Padded SourceAccount", { Statement: [{ Effect: "Allow", Principal: "*", Action: "s3:GetObject", Resource: "arn:aws:s3:::prod/*", Condition: { StringEquals: { "aws:SourceAccount": " 123456789012 " } } }] }],
+  ] as Array<[string, unknown]>) {
+    assert.equal(evaluateShareGate({ rawPayload: JSON.stringify(pol), creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "HOLD", `D: ${label} must HOLD`);
+  }
+
+  // E1, E2, E3, E4: sibling CidrIp+CidrIpv6, Terraform egress, SecurityGroupRules CidrIpv4, ancestor port reset, expanded zero IPv6
+  assert.equal(evaluateShareGate({ rawPayload: JSON.stringify({ IpPermissions: [{ FromPort: 22, ToPort: 22, IpProtocol: "tcp", CidrIp: "10.0.0.0/8", CidrIpv6: "::/0" }] }), creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "HOLD", "E1: sibling CidrIpv6 ::/0 must HOLD");
+  assert.equal(evaluateShareGate({ rawPayload: JSON.stringify({ type: "egress", from_port: 0, to_port: 0, protocol: "-1", cidr_blocks: ["0.0.0.0/0"] }), creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "REVIEW", "E2: Terraform egress must be REVIEW");
+  assert.equal(evaluateShareGate({ rawPayload: JSON.stringify({ IpPermissions: [], SecurityGroupRules: [{ IsEgress: false, FromPort: 22, ToPort: 22, IpProtocol: "tcp", CidrIpv4: "0.0.0.0/0" }] }), creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "HOLD", "E2: SecurityGroupRules CidrIpv4 22 must HOLD");
+  assert.equal(evaluateShareGate({ rawPayload: JSON.stringify({ from_port: 443, to_port: 443, protocol: "tcp", ingress: [{ cidr_blocks: ["0.0.0.0/0"] }] }), creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "HOLD", "E3: outer 443 must not leak into nested ingress without ports");
+  assert.equal(evaluateShareGate({ rawPayload: JSON.stringify({ IpPermissions: [{ FromPort: 22, ToPort: 22, IpProtocol: "tcp", Ipv6Ranges: [{ CidrIpv6: " 0:0:0:0:0:0:0:0/0 " }] }] }), creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "HOLD", "E4: expanded zero IPv6 /0 must HOLD");
+
+  // F1, F2, F3, F4: zone ID rejected, ::ffff: canonicalized, rightmost XFF only, cloudfront header gated by env, invalid port rejected
+  const { clientIp } = await import("../lib/rate-limit.ts");
+  assert.equal(clientIp(new Request("http://x", { headers: { "x-forwarded-for": "2001:db8::1%eth0" } })), "local", "F1: zone ID must be rejected");
+  assert.equal(clientIp(new Request("http://x", { headers: { "x-forwarded-for": "1.2.3.4, ::ffff:203.0.113.10:54321" } })), "203.0.113.10", "F2: mapped IPv6 with port must canonicalize to IPv4");
+  assert.equal(clientIp(new Request("http://x", { headers: { "x-forwarded-for": "1.2.3.4, not-an-ip" } })), "local", "F2: invalid rightmost XFF must NOT trust left hop");
+  assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "9.9.9.9:1234", "x-forwarded-for": "203.0.113.10" } })), "203.0.113.10", "F3: cloudfront-viewer-address untrusted by default");
+  const prevCf = process.env.TRUST_CLOUDFRONT_VIEWER_ADDRESS;
+  process.env.TRUST_CLOUDFRONT_VIEWER_ADDRESS = "1";
+  try {
+    assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "2001:db8::1234" } })), "2001:db8::1234");
+    assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "203.0.113.10:99999" } })), "local", "F4: port >65535 rejected");
+  } finally {
+    if (prevCf === undefined) delete process.env.TRUST_CLOUDFRONT_VIEWER_ADDRESS;
+    else process.env.TRUST_CLOUDFRONT_VIEWER_ADDRESS = prevCf;
+  }
+
+  // F5: strict media type and fatal UTF-8 check in API routes
+  const { readFileSync } = await import("node:fs");
+  const routeSrc = readFileSync(new URL("../app/api/guardian/route.ts", import.meta.url), "utf8");
+  const execSrc = readFileSync(new URL("../app/api/guardian/execute/route.ts", import.meta.url), "utf8");
+  assert.ok(routeSrc.includes('ct.split(";")[0].trim() !== "application/json"') && routeSrc.includes("fatal: true"));
+  assert.ok(execSrc.includes('ct.split(";")[0].trim() !== "application/json"') && execSrc.includes("fatal: true"));
 });

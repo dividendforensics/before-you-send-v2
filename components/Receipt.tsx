@@ -335,6 +335,7 @@ export default function Receipt({ receipt, onRestart }: { receipt: SavedReceipt;
             setCheckResult("");
           }}
           placeholder="Paste a receipt"
+          aria-label="Paste a receipt to verify its SHA-256 fingerprint"
         />
         <button className="ghost" type="button" onClick={async () => setCheckResult(await checkReceipt(pasted))} disabled={!pasted.trim()}>
           Check receipt
