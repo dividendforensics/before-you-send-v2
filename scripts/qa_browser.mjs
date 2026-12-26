@@ -57,8 +57,18 @@ try {
   const dCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const dPage = await dCtx.newPage();
   const consoleErrors = [];
+  const expectedSecurityConsoleLogs = [];
+  let expectStatus = null;
   const pageErrors = [];
-  dPage.on("console", (m) => { if (m.type() === "error") consoleErrors.push(m.text()); });
+  dPage.on("console", (m) => {
+    if (m.type() !== "error") return;
+    const txt = m.text();
+    if (expectStatus && txt.includes(`status of ${expectStatus}`)) {
+      expectedSecurityConsoleLogs.push(txt);
+    } else {
+      consoleErrors.push(txt);
+    }
+  });
   dPage.on("pageerror", (e) => pageErrors.push(String(e)));
 
   const tCold0 = Date.now();
@@ -111,6 +121,59 @@ try {
   await dPage.locator('[data-testid="approve-email"]').click();
   await dPage.locator('[data-testid="receipt-email"]').waitFor({ state: "visible" });
 
+  // Server execution gate proof inside real UI (valid dry-run HTTP 200, tampered HTTP 409)
+  await dPage.locator('[data-testid="exec-ok-email"]').click();
+  await dPage.locator('[data-testid="exec-result-email"]').waitFor({ state: "visible" });
+  const execOkText = await dPage.locator('[data-testid="exec-result-email"]').innerText();
+  check(execOkText.includes("HTTP 200") && execOkText.includes("executed=true"), `Expected HTTP 200 executed=true, got: ${execOkText}`);
+
+  expectStatus = 409;
+  await dPage.locator('[data-testid="exec-tamper-email"]').click();
+  await dPage.waitForTimeout(250);
+  expectStatus = null;
+  const execTamperText = await dPage.locator('[data-testid="exec-result-email"]').innerText();
+  check(execTamperText.includes("HTTP 409") && execTamperText.includes("executed=false") && execTamperText.includes("ERR_INPUT_MUTATED"), `Expected HTTP 409 ERR_INPUT_MUTATED, got: ${execTamperText}`);
+
+  // Direct HTTP attack check against /api/guardian/execute (attachment tamper + forged report + forged receiptSha256)
+  expectStatus = 403;
+  const directExec = await dPage.evaluate(async () => {
+    const baseEmail = {
+      senderEmail: "dev@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "team@northwind.example",
+      subject: "Report",
+      body: "Clean summary.",
+      attachments: "summary.pdf",
+      sourceFacts: "",
+      spendApproved: false,
+    };
+    const r = await fetch("/api/guardian", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ workflow: "email", payload: baseEmail }) });
+    const rep = await r.json();
+    const forgedRes = await fetch("/api/guardian/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        workflow: "email",
+        payload: { ...baseEmail, attachments: ".env.production" },
+        report: { gateDecision: "CLEAR" },
+        approval: {
+          workflow: "email",
+          reportInputSha256: rep.inputSha256,
+          approvedAt: "2026-12-26T00:00:00Z",
+          acknowledgedFindingIds: [],
+          appliedAutoFix: false,
+          reviewerNote: "",
+          scopeBoundaryAck: true,
+          receiptSha256: "0".repeat(64),
+        },
+      }),
+    });
+    return { status: forgedRes.status, body: await forgedRes.json() };
+  });
+  expectStatus = null;
+  console.log(`DIRECT_HTTP_EXEC_ATTACK status=${directExec.status} executed=${directExec.body.executed} code=${directExec.body.code}`);
+  check(directExec.status === 403 && directExec.body.executed === false && directExec.body.code === "ERR_APPROVAL_TAMPERED", "Direct HTTP forged approval attack was not blocked!");
+
   // Mutate 1 field after approval -> approval MUST be revoked!
   await dPage.locator("#em-recipients").fill("tampered@external-partner.test");
   await dPage.locator('[data-testid="approval-revoked"]').waitFor({ state: "visible" });
@@ -157,8 +220,9 @@ try {
   const histAfterClear = await dPage.locator('[data-testid="history-panel"]').innerText();
   check(histAfterClear.includes("Saved Local Audit Receipts (0)"), "History did not stay empty after clear + reload!");
 
-  console.log(`DESKTOP_ERRORS console=${consoleErrors.length} page=${pageErrors.length}`);
-  check(consoleErrors.length === 0, `Desktop console errors: ${consoleErrors.join(" | ")}`);
+  console.log(`DESKTOP_ERRORS unexpectedConsole=${consoleErrors.length} expectedSecurityDenies=${expectedSecurityConsoleLogs.length} page=${pageErrors.length}`);
+  check(expectedSecurityConsoleLogs.length === 2, `Expected 2 server deny logs (409,403), got ${expectedSecurityConsoleLogs.length}`);
+  check(consoleErrors.length === 0, `Desktop unexpected console errors: ${consoleErrors.join(" | ")}`);
   check(pageErrors.length === 0, `Desktop page errors: ${pageErrors.join(" | ")}`);
   await dCtx.close();
 

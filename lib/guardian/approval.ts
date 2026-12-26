@@ -72,8 +72,34 @@ export function createApproval(report: GuardianReport, options: ApprovalOptions)
   return { ...base, receiptSha256 };
 }
 
-/** Verifies approval against a freshly evaluated report; rejects any mutation or missing acknowledgement. */
+/** Verifies approval integrity and binding against a freshly evaluated report; rejects any mutation or forgery. */
 export function verifyApproval(report: GuardianReport, approval: ApprovalRecord): VerifyApprovalResult {
+  if (approval.workflow !== report.workflow) {
+    return {
+      ok: false,
+      code: "ERR_WORKFLOW_MISMATCH",
+      message: `Approval workflow (${approval.workflow}) does not match target workflow (${report.workflow}).`,
+    };
+  }
+
+  const expectedBase = {
+    workflow: approval.workflow,
+    reportInputSha256: approval.reportInputSha256,
+    approvedAt: approval.approvedAt,
+    acknowledgedFindingIds: [...new Set(approval.acknowledgedFindingIds)].sort(),
+    appliedAutoFix: Boolean(approval.appliedAutoFix),
+    reviewerNote: approval.reviewerNote.slice(0, 500),
+    scopeBoundaryAck: Boolean(approval.scopeBoundaryAck),
+  };
+  const recomputedReceiptSha = sha256Hex(canonicalStringify(expectedBase));
+  if (approval.receiptSha256 !== recomputedReceiptSha) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: "Approval record integrity check failed (receiptSha256 mismatch).",
+    };
+  }
+
   if (!approval.scopeBoundaryAck) {
     return {
       ok: false,

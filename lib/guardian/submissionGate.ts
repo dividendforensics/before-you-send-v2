@@ -77,7 +77,7 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
       autoFixable: false,
       fieldPath: "competitionId",
     });
-  } else if (existing.length >= maxEntries) {
+  } else if (!(targetCompId && idRecords.length > 0) && existing.length >= maxEntries) {
     findings.push({
       id: "sub-dup",
       workflow: "submission",

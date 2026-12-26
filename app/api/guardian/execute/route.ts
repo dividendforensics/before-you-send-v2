@@ -1,0 +1,90 @@
+import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { executeWithGuard } from "@/lib/guardian/index.ts";
+
+const EmailSchema = z.object({
+  senderEmail: z.string().max(320),
+  expectedOrgDomain: z.string().max(255),
+  recipients: z.string().max(4000),
+  subject: z.string().max(500),
+  body: z.string().max(20000),
+  attachments: z.string().max(4000),
+  sourceFacts: z.string().max(12000),
+  spendApproved: z.boolean(),
+});
+
+const ShareSchema = z.object({
+  rawPayload: z.string().max(40000),
+  creditExpiryIso: z.string().max(64),
+  judgingEndIso: z.string().max(64),
+});
+
+const SubmissionSchema = z.object({
+  competitionName: z.string().max(200),
+  competitionId: z.string().max(500),
+  existingSubmissions: z.string().max(4000),
+  existingSubmissionIds: z.string().max(8000),
+  maxEntriesPerPerson: z.number().int().min(1).max(100),
+  nowIso: z.string().max(64),
+  buildWindowStartIso: z.string().max(64),
+  deadlineIso: z.string().max(64),
+  preKickoffCodeRule: z.enum(["forbidden", "unknown", "allowed"]),
+  candidateCommitCountBeforeKickoff: z.number().int().min(0).max(1000000),
+  youtubeTitle: z.string().max(300),
+  youtubeDescription: z.string().max(8000),
+  requiredHashtag: z.string().max(100),
+  hashtagAtStart: z.boolean(),
+  videoDurationSec: z.number().min(0).max(86400),
+  maxVideoSec: z.number().min(0).max(86400),
+  freeCreditExpiryIso: z.string().max(64),
+  judgingEndIso: z.string().max(64),
+  hasLicense: z.boolean(),
+});
+
+const ApprovalSchema = z.object({
+  workflow: z.enum(["email", "share", "submission"]),
+  reportInputSha256: z.string().length(64),
+  approvedAt: z.string().max(64),
+  acknowledgedFindingIds: z.array(z.string().max(120)).max(200),
+  appliedAutoFix: z.boolean(),
+  reviewerNote: z.string().max(500),
+  scopeBoundaryAck: z.boolean(),
+  receiptSha256: z.string().length(64),
+});
+
+// Intentionally ignores any client-supplied `report` or `gateDecision` fields.
+const ExecuteSchema = z.discriminatedUnion("workflow", [
+  z.object({ workflow: z.literal("email"), payload: EmailSchema, approval: ApprovalSchema }),
+  z.object({ workflow: z.literal("share"), payload: ShareSchema, approval: ApprovalSchema }),
+  z.object({ workflow: z.literal("submission"), payload: SubmissionSchema, approval: ApprovalSchema }),
+]);
+
+export async function POST(req: NextRequest) {
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ ok: false, executed: false, error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  const parsed = ExecuteSchema.safeParse(body);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { ok: false, executed: false, error: "Invalid execute payload", issues: parsed.error.issues.slice(0, 5) },
+      { status: 400 },
+    );
+  }
+
+  const reqObj =
+    parsed.data.workflow === "email"
+      ? { workflow: "email" as const, payload: parsed.data.payload }
+      : parsed.data.workflow === "share"
+        ? { workflow: "share" as const, payload: parsed.data.payload }
+        : { workflow: "submission" as const, payload: parsed.data.payload };
+
+  const outcome = executeWithGuard(reqObj, parsed.data.approval, (report, record) => {
+    return `Dry-run accepted ${report.workflow.toUpperCase()} (${report.gateDecision}) input=${report.inputSha256.slice(0, 12)} receipt=${record.receiptSha256.slice(0, 12)}`;
+  });
+
+  return NextResponse.json(outcome.result, { status: outcome.httpStatus });
+}

@@ -9,6 +9,7 @@ import {
   evaluateEmailGate,
   evaluateShareGate,
   evaluateSubmissionGate,
+  executeWithGuard,
   parseSavedGuardianState,
   passesLuhn,
   redactSensitiveText,
@@ -197,11 +198,13 @@ test("adversarial value-mutation tests: single-field tamper revokes approval acr
   const emApp = createApproval(emRep, { acknowledgedFindingIds: emBlockIds, appliedAutoFix: false, reviewerNote: "ok", scopeBoundaryAck: true });
   assert.equal(verifyApproval(emRep, emApp).ok, true);
 
-  const missingScope = verifyApproval(emRep, { ...emApp, scopeBoundaryAck: false });
+  const missingScopeApp = createApproval(emRep, { acknowledgedFindingIds: emBlockIds, appliedAutoFix: false, reviewerNote: "ok", scopeBoundaryAck: false });
+  const missingScope = verifyApproval(emRep, missingScopeApp);
   assert.equal(missingScope.ok, false);
   if (!missingScope.ok) assert.equal(missingScope.code, "ERR_SCOPE_ACK_REQUIRED");
 
-  const missingAck = verifyApproval(emRep, { ...emApp, acknowledgedFindingIds: emBlockIds.slice(1) });
+  const missingAckApp = createApproval(emRep, { acknowledgedFindingIds: emBlockIds.slice(1), appliedAutoFix: false, reviewerNote: "ok", scopeBoundaryAck: true });
+  const missingAck = verifyApproval(emRep, missingAckApp);
   assert.equal(missingAck.ok, false);
   if (!missingAck.ok) assert.equal(missingAck.code, "ERR_UNACKNOWLEDGED_BLOCK");
 
@@ -284,4 +287,140 @@ test("parseSavedGuardianState survives 1,000 corrupted and prototype-pollution f
     assert.ok(Array.isArray(state.receipts));
     assert.equal(({} as Record<string, unknown>).polluted, undefined);
   }
+});
+
+test("executeWithGuard blocks server-side execution on post-approval tamper, forged receiptSha256, and workflow mismatch (sink calls === 0)", () => {
+  // Valid approved email executes dry-run sink exactly once
+  const emRep = evaluateEmailGate(EMAIL_PRESET, "2026-12-26T00:00:00Z");
+  const emBlockIds = emRep.findings.filter((f) => f.severity === "block").map((f) => f.id);
+  const emApp = createApproval(emRep, {
+    acknowledgedFindingIds: emBlockIds,
+    appliedAutoFix: false,
+    reviewerNote: "verified",
+    scopeBoundaryAck: true,
+    approvedAt: "2026-12-26T00:00:00Z",
+  });
+
+  let sinkCalls = 0;
+  const okOut = executeWithGuard(
+    { workflow: "email", payload: EMAIL_PRESET },
+    emApp,
+    () => {
+      sinkCalls += 1;
+      return "executed";
+    },
+    "2026-12-26T00:00:00Z",
+  );
+  assert.equal(okOut.httpStatus, 200);
+  assert.equal(okOut.result.executed, true);
+  assert.equal(sinkCalls, 1);
+
+  // 1) Mutate recipient after approval -> HTTP 409 ERR_INPUT_MUTATED, sink NOT called
+  let blockedCalls = 0;
+  const recOut = executeWithGuard(
+    { workflow: "email", payload: { ...EMAIL_PRESET, recipients: "attacker@evil.example" } },
+    emApp,
+    () => {
+      blockedCalls += 1;
+      return "should-not-run";
+    },
+    "2026-12-26T00:00:00Z",
+  );
+  assert.equal(recOut.httpStatus, 409);
+  assert.equal(recOut.result.executed, false);
+  assert.equal(recOut.result.code, "ERR_INPUT_MUTATED");
+  assert.equal(blockedCalls, 0);
+
+  // 2) Mutate attachment after approval -> HTTP 409 ERR_INPUT_MUTATED, sink NOT called
+  const attOut = executeWithGuard(
+    { workflow: "email", payload: { ...EMAIL_PRESET, attachments: "q4-summary.pdf\nid_rsa" } },
+    emApp,
+    () => {
+      blockedCalls += 1;
+      return "should-not-run";
+    },
+    "2026-12-26T00:00:00Z",
+  );
+  assert.equal(attOut.httpStatus, 409);
+  assert.equal(attOut.result.executed, false);
+  assert.equal(attOut.result.code, "ERR_INPUT_MUTATED");
+  assert.equal(blockedCalls, 0);
+
+  // 3) Mutate Drive share permission role -> HTTP 409 ERR_INPUT_MUTATED, sink NOT called
+  const shRep = evaluateShareGate(SHARE_PRESET, "2026-12-26T00:00:00Z");
+  const shApp = createApproval(shRep, {
+    acknowledgedFindingIds: shRep.findings.filter((f) => f.severity === "block").map((f) => f.id),
+    appliedAutoFix: false,
+    reviewerNote: "",
+    scopeBoundaryAck: true,
+    approvedAt: "2026-12-26T00:00:00Z",
+  });
+  const shOut = executeWithGuard(
+    { workflow: "share", payload: { ...SHARE_PRESET, rawPayload: SHARE_PRESET.rawPayload.replace('"reader"', '"writer"') } },
+    shApp,
+    () => {
+      blockedCalls += 1;
+      return "should-not-run";
+    },
+    "2026-12-26T00:00:00Z",
+  );
+  assert.equal(shOut.httpStatus, 409);
+  assert.equal(shOut.result.executed, false);
+  assert.equal(shOut.result.code, "ERR_INPUT_MUTATED");
+  assert.equal(blockedCalls, 0);
+
+  // 4) Forged acknowledgedFindingIds without recomputing receiptSha256 -> HTTP 403 ERR_APPROVAL_TAMPERED
+  const forgedOut = executeWithGuard(
+    { workflow: "email", payload: EMAIL_PRESET },
+    { ...emApp, acknowledgedFindingIds: [...emApp.acknowledgedFindingIds, "extra-forged"] },
+    () => {
+      blockedCalls += 1;
+      return "should-not-run";
+    },
+    "2026-12-26T00:00:00Z",
+  );
+  assert.equal(forgedOut.httpStatus, 403);
+  assert.equal(forgedOut.result.executed, false);
+  assert.equal(forgedOut.result.code, "ERR_APPROVAL_TAMPERED");
+  assert.equal(blockedCalls, 0);
+
+  // 5) Cross-workflow replay (email approval replayed against share workflow) -> HTTP 403 ERR_WORKFLOW_MISMATCH
+  const replayOut = executeWithGuard(
+    { workflow: "share", payload: SHARE_PRESET },
+    emApp,
+    () => {
+      blockedCalls += 1;
+      return "should-not-run";
+    },
+    "2026-12-26T00:00:00Z",
+  );
+  assert.equal(replayOut.httpStatus, 403);
+  assert.equal(replayOut.result.executed, false);
+  assert.equal(replayOut.result.code, "ERR_WORKFLOW_MISMATCH");
+  assert.equal(blockedCalls, 0);
+});
+
+test("regression: existing submission from a DIFFERENT competition unique ID does NOT false-positive block a new competition", () => {
+  const rep = evaluateSubmissionGate({
+    ...SUBMISSION_PRESET,
+    competitionName: "Fly.io Hack-mas",
+    competitionId: "fly-io-hackmas-2026",
+    existingSubmissions: "Before You Send",
+    existingSubmissionIds: "f6996585-e410-3e91-911c-cffaf779e7ae:Before You Send",
+    maxEntriesPerPerson: 1,
+    nowIso: "2026-12-27T12:00:00+09:00",
+    buildWindowStartIso: "2026-12-26T17:00:00+09:00",
+    deadlineIso: "2027-01-02T16:59:00+09:00",
+    youtubeTitle: "VaultSprite Demo",
+    youtubeDescription: "#Hackmas clean",
+    requiredHashtag: "#Hackmas",
+    hashtagAtStart: true,
+    videoDurationSec: 120,
+    maxVideoSec: 180,
+    freeCreditExpiryIso: "2027-01-20T00:00:00Z",
+    judgingEndIso: "2027-01-07T00:00:00Z",
+    hasLicense: true,
+  });
+  assert.equal(rep.findings.some((f) => f.ruleId === "SUBMISSION_DUPLICATE_ENTRY"), false);
+  assert.equal(rep.gateDecision, "CLEAR");
 });

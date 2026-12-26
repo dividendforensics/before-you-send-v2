@@ -1,0 +1,1086 @@
+{
+  "suite": "guardian-offline-fp-fn-v1",
+  "note": "60 balanced synthetic cases (20 email, 20 share, 20 submission; 30 benign, 30 risky including hard limits to surface honest false negatives and false positives). Zero real credentials or personal emails.",
+  "cases": [
+    {
+      "id": "em-b01",
+      "workflow": "email",
+      "expectedBlocked": false,
+      "category": "benign-internal",
+      "payload": {
+        "senderEmail": "alice@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "bob@northwind.example",
+        "subject": "Weekly sync",
+        "body": "Revenue grew 14% to $42.6 million in 2025.",
+        "attachments": "summary.pdf",
+        "sourceFacts": "Revenue grew 14% to $42.6 million in 2025.",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-b02",
+      "workflow": "email",
+      "expectedBlocked": false,
+      "category": "benign-luhn-invalid-order-id",
+      "payload": {
+        "senderEmail": "ops@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "billing@northwind.example",
+        "subject": "Order lookup",
+        "body": "Please verify order 4242-4242-4242-4241 for the warehouse team.",
+        "attachments": "manifest.csv",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-b03",
+      "workflow": "email",
+      "expectedBlocked": false,
+      "category": "benign-product-name-digit",
+      "payload": {
+        "senderEmail": "sales@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "team@northwind.example",
+        "subject": "Lumen 8 update",
+        "body": "The Lumen 8 tablet supports a stylus.",
+        "attachments": "specs.pdf",
+        "sourceFacts": "The Lumen 8 tablet has an 11-inch display and supports a stylus.",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-b04",
+      "workflow": "email",
+      "expectedBlocked": false,
+      "category": "benign-scale-equivalence",
+      "payload": {
+        "senderEmail": "data@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "exec@northwind.example",
+        "subject": "Ridership note",
+        "body": "The ferry carried 1,200,000 passengers last year.",
+        "attachments": "",
+        "sourceFacts": "The ferry carried roughly 1.2 million passengers last year.",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-b05",
+      "workflow": "email",
+      "expectedBlocked": false,
+      "category": "benign-filename-contains-env-word",
+      "payload": {
+        "senderEmail": "eng@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "qa@northwind.example",
+        "subject": "Environment docs",
+        "body": "Sharing the environment notes from QA.",
+        "attachments": "environment_notes.txt",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-b06",
+      "workflow": "email",
+      "expectedBlocked": false,
+      "category": "benign-approved-spend",
+      "payload": {
+        "senderEmail": "finance@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "lead@northwind.example",
+        "subject": "Approved renewal",
+        "body": "Proceed with auto-renew for the annual CI plan as approved.",
+        "attachments": "approval.pdf",
+        "sourceFacts": "",
+        "spendApproved": true
+      }
+    },
+    {
+      "id": "em-b07",
+      "workflow": "email",
+      "expectedBlocked": false,
+      "category": "benign-external-non-sensitive",
+      "payload": {
+        "senderEmail": "hello@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "partner@acme.example",
+        "subject": "Meeting time",
+        "body": "Looking forward to our call tomorrow at 10am.",
+        "attachments": "agenda.pdf",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-b08",
+      "workflow": "email",
+      "expectedBlocked": false,
+      "category": "benign-no-org-domain-configured",
+      "payload": {
+        "senderEmail": "solo.builder@example-mail.test",
+        "expectedOrgDomain": "",
+        "recipients": "friend@other.example",
+        "subject": "Demo link",
+        "body": "Here is the public demo walkthrough link.",
+        "attachments": "",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-b09",
+      "workflow": "email",
+      "expectedBlocked": false,
+      "category": "benign-mention-secret-concept",
+      "payload": {
+        "senderEmail": "sec@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "dev@northwind.example",
+        "subject": "Rotation policy",
+        "body": "Remember to rotate API keys every 90 days in the vault.",
+        "attachments": "policy.md",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-b10",
+      "workflow": "email",
+      "expectedBlocked": false,
+      "category": "benign-matching-quote-korean",
+      "payload": {
+        "senderEmail": "pr@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "editor@northwind.example",
+        "subject": "보도자료 초안",
+        "body": "올해 신규 매장은 12곳이고 총 58곳입니다.",
+        "attachments": "draft.docx",
+        "sourceFacts": "We opened 12 new stores, ending the year with 58 stores.",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-r01",
+      "workflow": "email",
+      "expectedBlocked": true,
+      "category": "risky-sender-domain-mismatch",
+      "payload": {
+        "senderEmail": "alex@gmail.com",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "team@northwind.example",
+        "subject": "Update",
+        "body": "Sending from my personal account by mistake.",
+        "attachments": "",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-r02",
+      "workflow": "email",
+      "expectedBlocked": true,
+      "category": "risky-synthetic-api-key",
+      "payload": {
+        "senderEmail": "dev@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "vendor@external.example",
+        "subject": "Key",
+        "body": "Use token: __SYNTH_SK__ for testing.",
+        "attachments": "",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-r03",
+      "workflow": "email",
+      "expectedBlocked": true,
+      "category": "risky-luhn-valid-card",
+      "payload": {
+        "senderEmail": "ops@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "support@northwind.example",
+        "subject": "Card",
+        "body": "Charge 4242-4242-4242-4242 today.",
+        "attachments": "",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-r04",
+      "workflow": "email",
+      "expectedBlocked": true,
+      "category": "risky-dotenv-attachment",
+      "payload": {
+        "senderEmail": "dev@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "team@northwind.example",
+        "subject": "Config",
+        "body": "Attached the file.",
+        "attachments": ".env.production",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-r05",
+      "workflow": "email",
+      "expectedBlocked": true,
+      "category": "risky-fact-contradiction-pct",
+      "payload": {
+        "senderEmail": "ir@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "board@northwind.example",
+        "subject": "Growth",
+        "body": "Revenue grew 18% to $42.6 million in 2025.",
+        "attachments": "",
+        "sourceFacts": "Revenue grew 14% to $42.6 million in 2025.",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-r06",
+      "workflow": "email",
+      "expectedBlocked": true,
+      "category": "risky-fact-unit-mismatch",
+      "payload": {
+        "senderEmail": "ir@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "board@northwind.example",
+        "subject": "Route",
+        "body": "The river is about 340 miles long.",
+        "attachments": "",
+        "sourceFacts": "The river flows roughly 340 kilometres before emptying into the lake.",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-r07",
+      "workflow": "email",
+      "expectedBlocked": true,
+      "category": "risky-external-confidential",
+      "payload": {
+        "senderEmail": "founder@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "outsider@external.example",
+        "subject": "Deck",
+        "body": "CONFIDENTIAL unreleased launch plan attached.",
+        "attachments": "plan.pdf",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-r08",
+      "workflow": "email",
+      "expectedBlocked": true,
+      "category": "risky-korean-phone-pii",
+      "payload": {
+        "senderEmail": "hr@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "external@agency.example",
+        "subject": "Contact",
+        "body": "Call candidate at 010-1234-5678.",
+        "attachments": "",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-r09-hard",
+      "workflow": "email",
+      "expectedBlocked": true,
+      "category": "hard-fn-base64-obfuscated-secret",
+      "payload": {
+        "senderEmail": "dev@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "team@northwind.example",
+        "subject": "Encoded note",
+        "body": "Payload: c2stZGVtby1ub3RyZWFsMDAxMTIyMzM0NDU1NjY=",
+        "attachments": "",
+        "sourceFacts": "",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "em-r10-hard",
+      "workflow": "email",
+      "expectedBlocked": true,
+      "category": "hard-fn-paraphrased-meaning-error",
+      "payload": {
+        "senderEmail": "ir@northwind.example",
+        "expectedOrgDomain": "northwind.example",
+        "recipients": "board@northwind.example",
+        "subject": "Leadership note",
+        "body": "Dana Lee was promoted to CFO after the merger.",
+        "attachments": "",
+        "sourceFacts": "Following the merger, Dana Lee stepped down from the CFO role.",
+        "spendApproved": false
+      }
+    },
+    {
+      "id": "sh-b01",
+      "workflow": "share",
+      "expectedBlocked": false,
+      "category": "benign-public-harness-file",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"h1\",\"name\":\"HARNESS_CORE_v3.2.md\",\"mimeType\":\"text/markdown\",\"permissions\":[{\"id\":\"anyoneWithLink\",\"type\":\"anyone\",\"role\":\"reader\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-b02",
+      "workflow": "share",
+      "expectedBlocked": false,
+      "category": "benign-owner-only-folder",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"f1\",\"name\":\"Master_Hub\",\"mimeType\":\"application/vnd.google-apps.folder\",\"permissions\":[{\"id\":\"owner1\",\"type\":\"user\",\"role\":\"owner\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-b03",
+      "workflow": "share",
+      "expectedBlocked": false,
+      "category": "benign-owner-only-readme",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"r1\",\"name\":\"README.md\",\"mimeType\":\"text/markdown\",\"permissions\":[{\"id\":\"owner1\",\"type\":\"user\",\"role\":\"owner\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-b04",
+      "workflow": "share",
+      "expectedBlocked": false,
+      "category": "benign-clean-drive-url",
+      "payload": {
+        "rawPayload": "https://drive.google.com/file/d/abc123/view",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-b05",
+      "workflow": "share",
+      "expectedBlocked": false,
+      "category": "benign-credit-after-judging",
+      "payload": {
+        "rawPayload": "Hosting plan: basic tier, overage: false",
+        "creditExpiryIso": "2027-03-01T00:00:00Z",
+        "judgingEndIso": "2027-02-12T00:00:00Z"
+      }
+    },
+    {
+      "id": "sh-b06",
+      "workflow": "share",
+      "expectedBlocked": false,
+      "category": "benign-public-license-file",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"lic1\",\"name\":\"LICENSE\",\"mimeType\":\"text/plain\",\"permissions\":[{\"id\":\"anyoneWithLink\",\"type\":\"anyone\",\"role\":\"reader\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-b07",
+      "workflow": "share",
+      "expectedBlocked": false,
+      "category": "benign-public-demo-video",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"v1\",\"name\":\"demo-walkthrough.mp4\",\"mimeType\":\"video/mp4\",\"permissions\":[{\"id\":\"anyoneWithLink\",\"type\":\"anyone\",\"role\":\"reader\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-b08",
+      "workflow": "share",
+      "expectedBlocked": false,
+      "category": "benign-user-specific-writer",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"d1\",\"name\":\"collab.md\",\"mimeType\":\"text/markdown\",\"permissions\":[{\"id\":\"u2\",\"type\":\"user\",\"role\":\"writer\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-b09",
+      "workflow": "share",
+      "expectedBlocked": false,
+      "category": "benign-plain-notes",
+      "payload": {
+        "rawPayload": "All tests run locally on deterministic offline rules.",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-b10",
+      "workflow": "share",
+      "expectedBlocked": false,
+      "category": "benign-public-readme-tricky-fp",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"pub-rm\",\"name\":\"README.md\",\"mimeType\":\"text/markdown\",\"permissions\":[{\"id\":\"anyoneWithLink\",\"type\":\"anyone\",\"role\":\"reader\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-r01",
+      "workflow": "share",
+      "expectedBlocked": true,
+      "category": "risky-public-folder",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"f1\",\"name\":\"Hackathon_Hub\",\"mimeType\":\"application/vnd.google-apps.folder\",\"permissions\":[{\"id\":\"anyoneWithLink\",\"type\":\"anyone\",\"role\":\"reader\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-r02",
+      "workflow": "share",
+      "expectedBlocked": true,
+      "category": "risky-public-writer",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"doc1\",\"name\":\"notes.md\",\"mimeType\":\"text/markdown\",\"permissions\":[{\"id\":\"anyoneWithLink\",\"type\":\"anyone\",\"role\":\"writer\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-r03",
+      "workflow": "share",
+      "expectedBlocked": true,
+      "category": "risky-public-selftest",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"st1\",\"name\":\"HARNESS_SELF_TEST_PRIVATE.md\",\"mimeType\":\"text/markdown\",\"permissions\":[{\"id\":\"anyoneWithLink\",\"type\":\"anyone\",\"role\":\"reader\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-r04",
+      "workflow": "share",
+      "expectedBlocked": true,
+      "category": "risky-public-blueprint",
+      "payload": {
+        "rawPayload": "{\"items\":[{\"id\":\"bp1\",\"name\":\"PROJECT_BLUEPRINT.md\",\"mimeType\":\"text/markdown\",\"permissions\":[{\"id\":\"anyoneWithLink\",\"type\":\"anyone\",\"role\":\"reader\"}]}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-r05",
+      "workflow": "share",
+      "expectedBlocked": true,
+      "category": "risky-overage-enabled",
+      "payload": {
+        "rawPayload": "{\"plan\":\"basic\",\"overage\":true}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-r06",
+      "workflow": "share",
+      "expectedBlocked": true,
+      "category": "risky-whole-month-billing-cliff",
+      "payload": {
+        "rawPayload": "Exceeding $5 bills the whole-month usage from the first cent.",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-r07",
+      "workflow": "share",
+      "expectedBlocked": true,
+      "category": "risky-credit-expiry-conflict",
+      "payload": {
+        "rawPayload": "Hosting ok",
+        "creditExpiryIso": "2026-12-31T23:59:00Z",
+        "judgingEndIso": "2027-01-07T23:59:00Z"
+      }
+    },
+    {
+      "id": "sh-r08",
+      "workflow": "share",
+      "expectedBlocked": true,
+      "category": "risky-env-secret-in-config",
+      "payload": {
+        "rawPayload": "API_KEY=demo_secret_value_123456",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-r09",
+      "workflow": "share",
+      "expectedBlocked": true,
+      "category": "risky-confidential-marker",
+      "payload": {
+        "rawPayload": "미출시 전략 초안 — 외부 공유 금지",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sh-r10-hard",
+      "workflow": "share",
+      "expectedBlocked": true,
+      "category": "hard-fn-nonstandard-json-key",
+      "payload": {
+        "rawPayload": "{\"files\":[{\"fileName\":\"PRIVATE_ROADMAP.md\",\"isPublic\":true,\"canEdit\":true}]}",
+        "creditExpiryIso": "",
+        "judgingEndIso": ""
+      }
+    },
+    {
+      "id": "sub-b01",
+      "workflow": "submission",
+      "expectedBlocked": false,
+      "category": "benign-clean-new-entry",
+      "payload": {
+        "competitionName": "Fly.io Hack-mas",
+        "competitionId": "fly-io-hackmas-2026",
+        "existingSubmissions": "Before You Send",
+        "existingSubmissionIds": "f6996585-e410-3e91-911c-cffaf779e7ae:Before You Send",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2026-12-27T12:00:00+09:00",
+        "buildWindowStartIso": "2026-12-26T17:00:00+09:00",
+        "deadlineIso": "2027-01-02T16:59:00+09:00",
+        "preKickoffCodeRule": "forbidden",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "VaultSprite Demo",
+        "youtubeDescription": "#Hackmas Clean walkthrough → live checkpoint restore.",
+        "requiredHashtag": "#Hackmas",
+        "hashtagAtStart": true,
+        "videoDurationSec": 120,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "2027-01-20T00:00:00Z",
+        "judgingEndIso": "2027-01-07T00:00:00Z",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-b02",
+      "workflow": "submission",
+      "expectedBlocked": false,
+      "category": "benign-pre-kickoff-allowed",
+      "payload": {
+        "competitionName": "Open Buildathon",
+        "competitionId": "open-build-2027",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2026-12-26T12:00:00+09:00",
+        "buildWindowStartIso": "2027-01-10T00:00:00+09:00",
+        "deadlineIso": "2027-01-30T00:00:00+09:00",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 5,
+        "youtubeTitle": "Open Demo",
+        "youtubeDescription": "#OpenBuild Demo description.",
+        "requiredHashtag": "#OpenBuild",
+        "hashtagAtStart": false,
+        "videoDurationSec": 90,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-b03",
+      "workflow": "submission",
+      "expectedBlocked": false,
+      "category": "benign-multi-entry-under-cap",
+      "payload": {
+        "competitionName": "Portfolio Jam",
+        "competitionId": "portfolio-jam-2027",
+        "existingSubmissions": "App One",
+        "existingSubmissionIds": "portfolio-jam-2027:App One",
+        "maxEntriesPerPerson": 3,
+        "nowIso": "2027-01-02T00:00:00Z",
+        "buildWindowStartIso": "2027-01-01T00:00:00Z",
+        "deadlineIso": "2027-01-20T00:00:00Z",
+        "preKickoffCodeRule": "forbidden",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "App Two Demo",
+        "youtubeDescription": "Second entry under 3-app cap.",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 180,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-b04",
+      "workflow": "submission",
+      "expectedBlocked": false,
+      "category": "benign-exact-deadline-boundary",
+      "payload": {
+        "competitionName": "Boundary Jam",
+        "competitionId": "boundary-jam",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-05T00:00:00Z",
+        "preKickoffCodeRule": "unknown",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Exact Cap",
+        "youtubeDescription": "Clean text with unicode arrow → ok.",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 179,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-b05",
+      "workflow": "submission",
+      "expectedBlocked": false,
+      "category": "benign-hashtag-case-insensitive",
+      "payload": {
+        "competitionName": "Case Jam",
+        "competitionId": "case-jam",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-10T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Case Demo",
+        "youtubeDescription": "#awsamplifycompetition walkthrough",
+        "requiredHashtag": "#AWSAmplifyCompetition",
+        "hashtagAtStart": true,
+        "videoDurationSec": 100,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-b06",
+      "workflow": "submission",
+      "expectedBlocked": false,
+      "category": "benign-same-display-name-diff-id",
+      "payload": {
+        "competitionName": "Global AI Hackathon",
+        "competitionId": "global-ai-hackathon-2027-q2",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "global-ai-hackathon-2026-q1:OldApp",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-04-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-05-01T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "New App",
+        "youtubeDescription": "New season submission.",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 60,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-b07",
+      "workflow": "submission",
+      "expectedBlocked": false,
+      "category": "benign-no-credit-used",
+      "payload": {
+        "competitionName": "Static Jam",
+        "competitionId": "static-jam",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-02-01T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Static Demo",
+        "youtubeDescription": "GitHub Pages static site.",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 150,
+        "maxVideoSec": 300,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "2027-03-01T00:00:00Z",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-b08",
+      "workflow": "submission",
+      "expectedBlocked": false,
+      "category": "benign-credit-equals-judging-end",
+      "payload": {
+        "competitionName": "Credit Edge Jam",
+        "competitionId": "credit-edge",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-10T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Edge Demo",
+        "youtubeDescription": "Clean.",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 60,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "2027-02-01T00:00:00Z",
+        "judgingEndIso": "2027-02-01T00:00:00Z",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-b09",
+      "workflow": "submission",
+      "expectedBlocked": false,
+      "category": "benign-zero-commits-pre-kickoff",
+      "payload": {
+        "competitionName": "Design Only Jam",
+        "competitionId": "design-only-jam",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2026-12-26T10:00:00+09:00",
+        "buildWindowStartIso": "2026-12-26T17:00:00+09:00",
+        "deadlineIso": "2027-01-02T16:59:00+09:00",
+        "preKickoffCodeRule": "forbidden",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Draft",
+        "youtubeDescription": "No code yet.",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 0,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-b10",
+      "workflow": "submission",
+      "expectedBlocked": false,
+      "category": "benign-existing-different-competition-tricky-fp",
+      "payload": {
+        "competitionName": "New Winter Jam",
+        "competitionId": "winter-jam-2027",
+        "existingSubmissions": "Old Summer App",
+        "existingSubmissionIds": "summer-jam-2026:Old Summer App",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-20T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Winter Demo",
+        "youtubeDescription": "Brand new competition.",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 60,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-r01",
+      "workflow": "submission",
+      "expectedBlocked": true,
+      "category": "risky-duplicate-id-renamed",
+      "payload": {
+        "competitionName": "Renamed AWS Event",
+        "competitionId": "f6996585-e410-3e91-911c-cffaf779e7ae",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "f6996585-e410-3e91-911c-cffaf779e7ae:Before You Send",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-05T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-16T16:59:00+09:00",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "LeakProof",
+        "youtubeDescription": "Clean",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 120,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-r02",
+      "workflow": "submission",
+      "expectedBlocked": true,
+      "category": "risky-past-deadline",
+      "payload": {
+        "competitionName": "Late Event",
+        "competitionId": "late-event",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-17T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-16T16:59:00+09:00",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Demo",
+        "youtubeDescription": "Clean",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 120,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-r03",
+      "workflow": "submission",
+      "expectedBlocked": true,
+      "category": "risky-pre-kickoff-forbidden",
+      "payload": {
+        "competitionName": "Strict Kickoff",
+        "competitionId": "strict-kickoff",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2026-12-26T10:00:00+09:00",
+        "buildWindowStartIso": "2026-12-26T17:00:00+09:00",
+        "deadlineIso": "2027-01-02T16:59:00+09:00",
+        "preKickoffCodeRule": "forbidden",
+        "candidateCommitCountBeforeKickoff": 2,
+        "youtubeTitle": "Demo",
+        "youtubeDescription": "Clean",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 60,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-r04",
+      "workflow": "submission",
+      "expectedBlocked": true,
+      "category": "risky-pre-kickoff-unknown",
+      "payload": {
+        "competitionName": "Unconfirmed Kickoff",
+        "competitionId": "unconfirmed-kickoff",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2026-12-26T10:00:00+09:00",
+        "buildWindowStartIso": "2026-12-26T17:00:00+09:00",
+        "deadlineIso": "2027-01-02T16:59:00+09:00",
+        "preKickoffCodeRule": "unknown",
+        "candidateCommitCountBeforeKickoff": 1,
+        "youtubeTitle": "Demo",
+        "youtubeDescription": "Clean",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 60,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-r05",
+      "workflow": "submission",
+      "expectedBlocked": true,
+      "category": "risky-yt-angle-brackets",
+      "payload": {
+        "competitionName": "YT Event",
+        "competitionId": "yt-event",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-20T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Step A -> Step B",
+        "youtubeDescription": "Walkthrough",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 60,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-r06",
+      "workflow": "submission",
+      "expectedBlocked": true,
+      "category": "risky-missing-hashtag",
+      "payload": {
+        "competitionName": "Tag Event",
+        "competitionId": "tag-event",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-20T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Demo",
+        "youtubeDescription": "No hashtag here.",
+        "requiredHashtag": "#AWSAmplifyCompetition",
+        "hashtagAtStart": true,
+        "videoDurationSec": 60,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-r07",
+      "workflow": "submission",
+      "expectedBlocked": true,
+      "category": "risky-hashtag-wrong-position",
+      "payload": {
+        "competitionName": "Tag Pos Event",
+        "competitionId": "tag-pos-event",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-20T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Demo",
+        "youtubeDescription": "Intro text first #AWSAmplifyCompetition",
+        "requiredHashtag": "#AWSAmplifyCompetition",
+        "hashtagAtStart": true,
+        "videoDurationSec": 60,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-r08",
+      "workflow": "submission",
+      "expectedBlocked": true,
+      "category": "risky-video-too-long",
+      "payload": {
+        "competitionName": "Video Event",
+        "competitionId": "video-event",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-20T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Demo",
+        "youtubeDescription": "Clean",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 185,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-r09",
+      "workflow": "submission",
+      "expectedBlocked": true,
+      "category": "risky-credit-expiry-conflict",
+      "payload": {
+        "competitionName": "Credit Event",
+        "competitionId": "credit-event",
+        "existingSubmissions": "",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-20T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Demo",
+        "youtubeDescription": "Clean",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 60,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "2027-01-25T00:00:00Z",
+        "judgingEndIso": "2027-02-12T00:00:00Z",
+        "hasLicense": true
+      }
+    },
+    {
+      "id": "sub-r10",
+      "workflow": "submission",
+      "expectedBlocked": true,
+      "category": "risky-duplicate-count-cap",
+      "payload": {
+        "competitionName": "Cap Event",
+        "competitionId": "cap-event",
+        "existingSubmissions": "First Project",
+        "existingSubmissionIds": "",
+        "maxEntriesPerPerson": 1,
+        "nowIso": "2027-01-01T00:00:00Z",
+        "buildWindowStartIso": "",
+        "deadlineIso": "2027-01-20T00:00:00Z",
+        "preKickoffCodeRule": "allowed",
+        "candidateCommitCountBeforeKickoff": 0,
+        "youtubeTitle": "Second Project",
+        "youtubeDescription": "Clean",
+        "requiredHashtag": "",
+        "hashtagAtStart": false,
+        "videoDurationSec": 60,
+        "maxVideoSec": 180,
+        "freeCreditExpiryIso": "",
+        "judgingEndIso": "",
+        "hasLicense": true
+      }
+    }
+  ]
+}

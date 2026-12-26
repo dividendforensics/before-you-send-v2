@@ -17,6 +17,7 @@ import {
   verifyApproval,
   type ApprovalRecord,
   type EmailGateInput,
+  type ExecutionResult,
   type GuardianReport,
   type GuardianWorkflow,
   type PersistedGuardianState,
@@ -103,6 +104,7 @@ export default function GuardianWorkspace() {
 
   const [reports, setReports] = useState<Partial<Record<GuardianWorkflow, GuardianReport>>>({});
   const [approvals, setApprovals] = useState<Partial<Record<GuardianWorkflow, ApprovalRecord>>>({});
+  const [execResults, setExecResults] = useState<Partial<Record<GuardianWorkflow, { status: number; body: ExecutionResult }>>>({});
   const [revokedNotice, setRevokedNotice] = useState<Partial<Record<GuardianWorkflow, boolean>>>({});
   const [appliedAutoFix, setAppliedAutoFix] = useState<Partial<Record<GuardianWorkflow, boolean>>>({});
   const [ackIds, setAckIds] = useState<Partial<Record<GuardianWorkflow, string[]>>>({});
@@ -141,6 +143,12 @@ export default function GuardianWorkspace() {
 
   function invalidateApproval(wf: GuardianWorkflow) {
     setApprovals((prev) => {
+      if (!prev[wf]) return prev;
+      const next = { ...prev };
+      delete next[wf];
+      return next;
+    });
+    setExecResults((prev) => {
       if (!prev[wf]) return prev;
       const next = { ...prev };
       delete next[wf];
@@ -330,6 +338,30 @@ export default function GuardianWorkspace() {
       // Ignore storage errors.
     }
     flash("Saved audit history deleted.");
+  }
+
+  async function runServerExecution(wf: GuardianWorkflow, tamper: boolean) {
+    const app = approvals[wf];
+    if (!app) return;
+    const basePayload = wf === "email" ? email : wf === "share" ? share : submission;
+    const payload = tamper
+      ? wf === "email"
+        ? { ...email, recipients: "tampered@evil.example" }
+        : wf === "share"
+          ? { ...share, rawPayload: share.rawPayload.replace('"reader"', '"writer"') + " " }
+          : { ...submission, competitionId: `${submission.competitionId}-tampered` }
+      : basePayload;
+    try {
+      const res = await fetch("/api/guardian/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workflow: wf, payload, approval: app }),
+      });
+      const body = (await res.json()) as ExecutionResult;
+      setExecResults((prev) => ({ ...prev, [wf]: { status: res.status, body } }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Server execution check failed.");
+    }
   }
 
   const blockFindings = activeReport ? activeReport.findings.filter((f) => f.severity === "block") : [];
@@ -874,6 +906,22 @@ export default function GuardianWorkspace() {
                 <button
                   type="button"
                   className="ghost"
+                  data-testid={`exec-ok-${activeWf}`}
+                  onClick={() => void runServerExecution(activeWf, false)}
+                >
+                  Execute Dry-Run via Server Gate
+                </button>
+                <button
+                  type="button"
+                  className="ghost"
+                  data-testid={`exec-tamper-${activeWf}`}
+                  onClick={() => void runServerExecution(activeWf, true)}
+                >
+                  Simulate Post-Approval Tamper
+                </button>
+                <button
+                  type="button"
+                  className="ghost"
                   onClick={() =>
                     downloadJson(`bys-v2-${activeWf}-receipt-${verifiedReceipt.receiptSha256.slice(0, 8)}.json`, verifiedReceipt.receiptJson)
                   }
@@ -881,6 +929,19 @@ export default function GuardianWorkspace() {
                   Download JSON Audit Log
                 </button>
               </div>
+              {execResults[activeWf] && (
+                <div
+                  className={`note small exec-result ${execResults[activeWf]!.body.executed ? "er-ok" : "er-block"}`}
+                  data-testid={`exec-result-${activeWf}`}
+                >
+                  <strong>
+                    Server Gate HTTP {execResults[activeWf]!.status} · executed={String(execResults[activeWf]!.body.executed)}
+                    {execResults[activeWf]!.body.code ? ` · ${execResults[activeWf]!.body.code}` : ""}
+                  </strong>
+                  <div>{execResults[activeWf]!.body.message}</div>
+                  {execResults[activeWf]!.body.actionSummary && <div>{execResults[activeWf]!.body.actionSummary}</div>}
+                </div>
+              )}
             </div>
           )}
         </>

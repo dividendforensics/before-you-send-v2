@@ -158,3 +158,6 @@ select { width: 100%; font: inherit; color: inherit; border: 1px solid var(--lin
   main { padding: 24px 14px 60px; }
   button, .link, .tab-btn { min-height: 44px; }
 }
+.exec-result { margin-top: 12px; border: 1px solid var(--line); }
+.er-ok { background: #dcfce7; border-color: #86efac; color: #14532d; }
+.er-block { background: #fee2e2; border-color: #fca5a5; color: #7f1d1d; }

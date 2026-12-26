@@ -34,7 +34,23 @@ export interface GuardianReport {
 export type ApprovalErrorCode =
   | "ERR_INPUT_MUTATED"
   | "ERR_UNACKNOWLEDGED_BLOCK"
-  | "ERR_SCOPE_ACK_REQUIRED";
+  | "ERR_SCOPE_ACK_REQUIRED"
+  | "ERR_APPROVAL_TAMPERED"
+  | "ERR_WORKFLOW_MISMATCH";
+
+export interface ExecutionResult {
+  ok: boolean;
+  executed: boolean;
+  executionMode: "dry-run-local (no external SMTP/Drive/portal call)";
+  workflow: GuardianWorkflow;
+  code?: ApprovalErrorCode;
+  message: string;
+  expectedInputSha256?: string;
+  actualInputSha256?: string;
+  receiptSha256?: string;
+  executedAt?: string;
+  actionSummary?: string;
+}
 
 export interface ApprovalRecord {
   workflow: GuardianWorkflow;
