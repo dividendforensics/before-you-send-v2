@@ -1,6 +1,8 @@
 // Deterministic secret, credential, PII, obfuscated token, and sensitive-strategy detectors.
 // Note: detects common secret/credential formats; cannot guarantee catching every possible secret.
 
+import type { Finding } from "./types.ts";
+
 export interface SensitiveHit {
   ruleId: string;
   label: string;
@@ -8,37 +10,59 @@ export interface SensitiveHit {
   kind: "secret" | "pii" | "strategy" | "url_param";
 }
 
-const ZERO_WIDTH_RE = /[\u200B\u200C\u200D\u2060\uFEFF\u00AD]/g;
+// Strips zero-width, bidi control, soft hyphen, variation selector, and Unicode format characters.
+const ZERO_WIDTH_RE = /[\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFE00-\uFE0F\uFEFF]/g;
 
-/** Strips invisible zero-width Unicode characters used to evade naive string scanners. */
+/** Strips invisible zero-width and bidi Unicode characters used to evade naive string scanners. */
 export function stripZeroWidth(text: string): string {
   return text.replace(ZERO_WIDTH_RE, "");
 }
 
-// PEM private key full-block regex:
-// 1) Matches BEGIN ... through matching END ... across multiple lines.
-// 2) If END is missing, consumes optional inline base64 and subsequent PEM header/base64 lines only
-//    (stops before blank lines or ordinary prose lines like "Thanks, Alex").
-const PEM_BEGIN =
-  "-----BEGIN (?:ENCRYPTED |RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY(?: BLOCK)?-----";
-const PEM_END =
-  "-----END (?:ENCRYPTED |RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY(?: BLOCK)?-----";
-const PEM_BODY_LINE =
-  "(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\\r\\n]*|[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]{2,}={1,2}|(?=[A-Za-z0-9+/]*[0-9+/])[A-Za-z0-9+/]{4,}={0,2})";
+/** Strips invisible controls and applies NFKC normalization (catches fullwidth ASCII evasions like ｓｋ－...). */
+export function normalizeForScan(text: string): string {
+  return stripZeroWidth(text).normalize("NFKC");
+}
 
-const PEM_BLOCK_RE = new RegExp(
-  `${PEM_BEGIN}(?:[\\s\\S]*?${PEM_END}|(?:[ \\t]+[A-Za-z0-9+/]{16,}={0,2})?(?:\\r?\\n${PEM_BODY_LINE})*)`,
+// PEM private key full-block regex (O(N)-bounded, supports multi-modifier headers & escaped JSON \n):
+// - Closed blocks match BEGIN...END (up to 16 KB, never crossing another BEGIN header).
+// - Truncated blocks (no END) consume optional inline base64 and subsequent PEM header/base64 lines
+//   across both real newlines and JSON-escaped "\\n" (incl. RFC 1421 blank line after DEK-Info).
+const PEM_MODIFIERS = "(?:(?:ENCRYPTED|RSA|EC|OPENSSH|DSA|PGP|PKCS8|SSH2) ){0,3}";
+const PEM_BEGIN_SRC = `-----BEGIN ${PEM_MODIFIERS}PRIVATE KEY(?: BLOCK)?-----`;
+const PEM_END_SRC = `-----END ${PEM_MODIFIERS}PRIVATE KEY(?: BLOCK)?-----`;
+const PEM_NL_SRC = "(?:(?:\\\\r)?\\\\n|\\r?\\n)";
+const PEM_BODY_LINE_SRC =
+  "(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash):[^\\r\\n\"\\\\]*|[A-Za-z0-9+/]{16,}={0,2}|[A-Za-z0-9+/]{2,}={1,2}|(?=[A-Za-z0-9+/]*[0-9+/])[A-Za-z0-9+/]{4,}={0,2})";
+
+const PEM_CLOSED_RE = new RegExp(
+  `${PEM_BEGIN_SRC}(?:(?!-----BEGIN )[\\s\\S]){0,16384}?${PEM_END_SRC}`,
   "g",
 );
-const PEM_END_ORPHAN_RE = new RegExp(PEM_END, "g");
+const PEM_TRUNC_RE = new RegExp(
+  `${PEM_BEGIN_SRC}(?:[ \\t]+[A-Za-z0-9+/]{16,}={0,2})?(?:${PEM_NL_SRC}(?:[ \\t]*${PEM_NL_SRC})?[ \\t]*${PEM_BODY_LINE_SRC})*`,
+  "g",
+);
+const PEM_END_ORPHAN_RE = new RegExp(PEM_END_SRC, "g");
 
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+// Broadened JWT detector (allows numeric/whitespace payload starts beyond eyJ; still verified by JSON decode).
+const JWT_RE = /(?<![A-Za-z0-9_-])ey[A-Za-z0-9_-]{8,}\.ey[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g;
 
-const API_KEY_PATTERNS: Array<{ ruleId: string; label: string; regex: RegExp; validate?: (match: string) => boolean }> = [
+const API_KEY_PATTERNS: Array<{
+  ruleId: string;
+  label: string;
+  regex: RegExp;
+  validate?: (match: string) => boolean;
+  replaceValueOnly?: (match: string) => string;
+}> = [
   {
     ruleId: "SECRET_PEM_KEY",
     label: "PEM private key block",
-    regex: PEM_BLOCK_RE,
+    regex: PEM_CLOSED_RE,
+  },
+  {
+    ruleId: "SECRET_PEM_KEY",
+    label: "PEM private key block (truncated)",
+    regex: PEM_TRUNC_RE,
   },
   {
     ruleId: "SECRET_PEM_KEY",
@@ -48,22 +72,27 @@ const API_KEY_PATTERNS: Array<{ ruleId: string; label: string; regex: RegExp; va
   {
     ruleId: "SECRET_OPENAI_STYLE_KEY",
     label: "API key (sk- prefix)",
-    regex: /\bsk-[A-Za-z0-9_-]{16,}\b/g,
+    regex: /(?<![A-Za-z0-9-])sk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g,
   },
   {
     ruleId: "SECRET_STRIPE_KEY",
     label: "Stripe secret / webhook key",
-    regex: /\b(?:(?:sk|rk)_live_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,})\b/g,
+    regex: /(?<![A-Za-z0-9-])(?:(?:sk|rk)_live_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,})(?![A-Za-z0-9_-])/g,
   },
   {
     ruleId: "SECRET_GITHUB_TOKEN",
     label: "GitHub token",
-    regex: /\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
+    regex: /(?<![A-Za-z0-9-])(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_-])/g,
+  },
+  {
+    ruleId: "SECRET_GITLAB_TOKEN",
+    label: "GitLab token",
+    regex: /(?<![A-Za-z0-9-])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
   },
   {
     ruleId: "SECRET_GOOGLE_API_KEY",
     label: "Google API key",
-    regex: /\bAIza[A-Za-z0-9_-]{16,}\b/g,
+    regex: /(?<![A-Za-z0-9-])AIza[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g,
   },
   {
     ruleId: "SECRET_AWS_ACCESS_KEY",
@@ -73,7 +102,72 @@ const API_KEY_PATTERNS: Array<{ ruleId: string; label: string; regex: RegExp; va
   {
     ruleId: "SECRET_SLACK_TOKEN",
     label: "Slack token",
-    regex: /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/g,
+    regex: /(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{12,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    ruleId: "SECRET_HUGGINGFACE_TOKEN",
+    label: "HuggingFace token",
+    regex: /(?<![A-Za-z0-9-])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    ruleId: "SECRET_NPM_TOKEN",
+    label: "npm access token",
+    regex: /(?<![A-Za-z0-9-])npm_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    ruleId: "SECRET_PYPI_TOKEN",
+    label: "PyPI API token",
+    regex: /(?<![A-Za-z0-9-])pypi-[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    ruleId: "SECRET_SENDGRID_KEY",
+    label: "SendGrid API key",
+    regex: /(?<![A-Za-z0-9-])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    ruleId: "SECRET_DATABRICKS_TOKEN",
+    label: "Databricks access token",
+    regex: /(?<![A-Za-z0-9-])dapi[a-f0-9]{32}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    ruleId: "SECRET_SUPABASE_TOKEN",
+    label: "Supabase access / secret key",
+    regex: /(?<![A-Za-z0-9-])(?:sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])/g,
+  },
+  {
+    ruleId: "SECRET_TELEGRAM_BOT_TOKEN",
+    label: "Telegram bot token",
+    regex: /(?<!\d)\d{8,12}:AA[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])/g,
+  },
+  {
+    ruleId: "SECRET_WEBHOOK_URL",
+    label: "Discord / Slack webhook URL",
+    regex: /https:\/\/(?:hooks\.slack\.com\/services\/T[A-Za-z0-9]+\/B[A-Za-z0-9]+\/[A-Za-z0-9]+|(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+)/gi,
+  },
+  {
+    ruleId: "SECRET_DB_URL",
+    label: "Database/broker URL with embedded password",
+    regex: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|mssql|clickhouse):\/\/[^/\s:@"'`]*:[^@\s"'`]{4,256}@[^\s"'`]+/gi,
+    validate: (m) => {
+      const pm = m.match(/:\/\/[^/\s:@"'`]*:([^@\s"'`]+)@/);
+      return Boolean(pm && !EXACT_REDACTED_RE.test(pm[1]));
+    },
+    replaceValueOnly: (m) =>
+      m.replace(/^([a-z+]+:\/\/[^/\s:@"'`]*:)([^@\s"'`]{4,256})(@)/i, "$1[REDACTED_SECRET_DB_URL]$3"),
+  },
+  {
+    ruleId: "SECRET_AUTH_HEADER",
+    label: "Authorization header token",
+    regex: /(["']?)Authorization\1[ \t]*[:=][ \t]*["']?(?:Bearer|Basic|Token|ApiKey)[ \t]+[^\s"'`,;]{8,2048}/gi,
+    validate: (m) => {
+      const val = m.replace(/^(?:["']?Authorization["']?)[ \t]*[:=][ \t]*["']?(?:Bearer|Basic|Token|ApiKey)[ \t]+/i, "");
+      return !isExactPlaceholder(val);
+    },
+    replaceValueOnly: (m) =>
+      m.replace(
+        /^((?:["']?Authorization["']?)[ \t]*[:=][ \t]*["']?(?:Bearer|Basic|Token|ApiKey)[ \t]+)[^\s"'`,;]{8,2048}/i,
+        "$1[REDACTED_SECRET_AUTH_HEADER]",
+      ),
   },
   {
     ruleId: "SECRET_JWT_TOKEN",
@@ -83,10 +177,14 @@ const API_KEY_PATTERNS: Array<{ ruleId: string; label: string; regex: RegExp; va
   },
 ];
 
-// Matches env vars, colon-separated credentials, and JSON key-value pairs (including underscore-prefixed names
-// such as AWS_SECRET_ACCESS_KEY, DB_PASSWORD, OPENAI_API_KEY, and quoted values PASSWORD="...").
+// Unified credential key-value / env / JSON detector (supports underscore prefixes up to 64 chars,
+// camelCase stems like openaiApiKey / jwtSecret / adminPassword, AWS_SESSION_TOKEN, and values up to 4096 chars).
 const CRED_ASSIGNMENT_RE =
-  /(?<![A-Za-z0-9_])(["']?)((?:[A-Za-z][A-Za-z0-9_-]{0,30}_)?(?:api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bearer[_-]?token|private[_-]?key|client[_-]?secret|signing[_-]?secret|app[_-]?secret|webhook[_-]?secret|db[_-]?pass(?:word)?|passwd|password|secret|token))\1([ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,256})"|'([^'\r\n]{6,256})'|([^\s"'`,;{}[\]()<>]{6,256}))/gi;
+  /(?<![A-Za-z0-9_])(["']?)((?:[A-Za-z][A-Za-z0-9_-]{0,63}[_-]?){0,1}(?:api[_-]?key|apikey|secret[_-]?access[_-]?key|secret[_-]?key|secretkey|access[_-]?token|accesstoken|auth[_-]?token|authtoken|refresh[_-]?token|refreshtoken|bearer[_-]?token|session[_-]?token|sessiontoken|private[_-]?key|privatekey|client[_-]?secret|clientsecret|signing[_-]?secret|app[_-]?secret|webhook[_-]?secret|database[_-]?url|connection[_-]?string|db[_-]?pass(?:word)?|passwd|password|secret|token))\1([ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,4096})"|'([^'\r\n]{6,4096})'|([^\s"'`,;]{6,4096}))/gi;
+
+// Korean credential assignment detector (supports compound prefixes like `관리자비밀번호: qwer1234!`)
+const KO_CRED_ASSIGNMENT_RE =
+  /(?<![가-힣A-Za-z0-9_])(["']?)((?:[가-힣]{0,8})?(?:비밀번호|비번|패스워드|비밀키|인증키|시크릿키?|액세스\s*키|토큰))\1([ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,4096})"|'([^'\r\n]{6,4096})'|([^\s"'`,;]{6,4096}))/g;
 
 const PLACEHOLDER_EXACT = new Set([
   "placeholder",
@@ -143,7 +241,14 @@ const PLACEHOLDER_EXACT = new Set([
 ]);
 
 const INSTRUCTION_PROSE_RE =
-  /^(?:see|check|ask|get|find|stored|kept|managed|configured|reset|use|refer|contact|please|not\s+set|no\s+password|your\s+own|from\s+the)\b/i;
+  /^(?:see|check|ask|get|find|stored|kept|managed|configured|reset|use|refer|contact|please|not\s+set|no\s+password|your\s+own|from\s+the|rotated\s+weekly)\b/i;
+const KO_PLACEHOLDER_RE =
+  /(?:관리자|문의|위키|참고|없음|미설정|재설정|보관함|금고|입력하|발급받|변경하|안내|문서|슬랙|예시|플레이스홀더)/;
+const SAFE_ANGLE_PLACEHOLDER_RE =
+  /^<(?:your|my|insert|enter|replace|redacted|masked|secret|api|key|token|pass|password|set|none|placeholder|example|value|env|todo|tbd)[^>]*>$/i;
+const EXACT_REDACTED_RE = /^\[REDACTED_[A-Z0-9_]+\]$/i;
+const PROSE_FIRST_WORD_RE =
+  /^(?:see|check|ask|get|find|stored|kept|managed|configured|reset|use|refer|contact|please|not|none|unknown|pending|rotated|hidden|masked|encrypted|placeholder|example|default|public|private|strict|internal|external|available|provided|required|optional|shared|saved|located|read|follow|visit|open)$/i;
 
 const STRATEGY_MARKERS: RegExp[] = [
   /\bCONFIDENTIAL\b/gi,
@@ -156,14 +261,45 @@ const STRATEGY_MARKERS: RegExp[] = [
 ];
 
 const OUID_PATTERN = /[?&]ouid=[A-Za-z0-9_-]+/gi;
-const PHONE_PATTERN = /\b(?:\+?82[- ]?10|01[016789])[- ]?\d{3,4}[- ]?\d{4}\b/g;
-const CARD_CANDIDATE_PATTERN = /\b(?:\d{4}[ -]?){3}\d{4}\b/g;
-const BASE64_CANDIDATE_RE = /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,256}={0,2}(?![A-Za-z0-9+/=])/g;
-const URL_ENC_CANDIDATE_RE = /(?:[A-Za-z0-9_.~-]|%[0-9A-Fa-f]{2}){20,256}/g;
+// Supports hyphen, space, and dot separators (e.g. 010.1234.5678, +82 10 9876 5432); allows trailing sentence period, rejects IPv4 & version numbers like 0.10.1234.5678.
+const PHONE_PATTERN = /(?<![.\d])(?:\+?82[- .]?10|01[016789])[- .]?\d{3,4}[- .]?\d{4}(?!\d|\.\d)/g;
+// Korean Resident Registration Number (RRN) with strict YYMMDD + valid century digit (1-8) check.
+const RRN_PATTERN = /(?<!\d)(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])-([1-8])\d{6}(?!\d)/g;
+// 16-digit payment cards AND 15-digit Amex format (all Luhn-validated).
+const CARD_CANDIDATE_PATTERN = /(?<!\d)(?:\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}|3[47]\d{2}[ -]?\d{6}[ -]?\d{5}|3[47]\d{2}[ -]?\d{4}[ -]?\d{4}[ -]?\d{3})(?!\d)/g;
+const BASE64_CANDIDATE_RE = /(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,4096}={0,2}(?![A-Za-z0-9+/_=-])/g;
+const URL_ENC_CANDIDATE_RE = /(?:[A-Za-z0-9_.~-]|%[0-9A-Fa-f]{2}){12,4096}/g;
 
-function decodeBase64Url(segment: string): string | null {
+function isExactPlaceholder(trimmed: string): boolean {
+  if (EXACT_REDACTED_RE.test(trimmed)) return true;
+  if (/^[xX*•#._-]+$/.test(trimmed)) return true;
+  if (
+    SAFE_ANGLE_PLACEHOLDER_RE.test(trimmed) ||
+    /^\$\{[^}]+\}$/.test(trimmed) ||
+    /^\{\{[^}]+\}\}$/.test(trimmed) ||
+    /^\$[A-Z_][A-Z0-9_]*$/.test(trimmed) ||
+    /^%[A-Z_][A-Z0-9_]*%$/.test(trimmed)
+  ) {
+    return true;
+  }
+  return PLACEHOLDER_EXACT.has(trimmed.toLowerCase());
+}
+
+function isValidRrnDate(yy: number, mm: number, dd: number, genderDigit: number): boolean {
+  let century = 1900;
+  if (genderDigit === 3 || genderDigit === 4 || genderDigit === 7 || genderDigit === 8) {
+    century = 2000;
+  } else if (genderDigit === 9 || genderDigit === 0) {
+    century = 1800;
+  }
+  const year = century + yy;
+  const d = new Date(Date.UTC(year, mm - 1, dd));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === mm - 1 && d.getUTCDate() === dd;
+}
+
+function decodeBase64Flexible(token: string): string | null {
   try {
-    const norm = segment.replace(/-/g, "+").replace(/_/g, "/");
+    const norm = token.replace(/-/g, "+").replace(/_/g, "/");
     const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
     return safeDecodeBase64(norm + pad);
   } catch {
@@ -174,10 +310,29 @@ function decodeBase64Url(segment: string): string | null {
 function isValidJwtHeader(token: string): boolean {
   const parts = token.split(".");
   if (parts.length !== 3) return false;
-  const header = decodeBase64Url(parts[0]);
-  const payload = decodeBase64Url(parts[1]);
+  const header = decodeBase64Flexible(parts[0]);
+  const payload = decodeBase64Flexible(parts[1]);
   if (!header || !payload) return false;
   return header.trimStart().startsWith("{") && payload.trimStart().startsWith("{");
+}
+
+function isGenuineImageDataUri(fullUri: string): boolean {
+  const comma = fullUri.indexOf(",");
+  if (comma === -1) return false;
+  const b64Head = fullUri.slice(comma + 1, comma + 64);
+  const decoded = decodeBase64Flexible(b64Head);
+  if (!decoded) return false;
+  // Verify binary magic bytes (PNG, JPEG, GIF, RIFF/WEBP) or SVG markup
+  const b0 = decoded.charCodeAt(0);
+  const b1 = decoded.charCodeAt(1);
+  const b2 = decoded.charCodeAt(2);
+  const b3 = decoded.charCodeAt(3);
+  if (b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47) return true; // PNG
+  if (b0 === 0xff && b1 === 0xd8 && b2 === 0xff) return true; // JPEG
+  if (decoded.startsWith("GIF8")) return true; // GIF
+  if (decoded.startsWith("RIFF") && decoded.slice(8, 12) === "WEBP") return true; // WEBP
+  if (/^\s*(?:<\?xml|<svg)/i.test(decoded)) return true; // SVG
+  return false;
 }
 
 function isPlaceholderSecretValue(
@@ -185,15 +340,16 @@ function isPlaceholderSecretValue(
   separator: string,
   trailingRestOfLine: string,
   wasQuoted: boolean,
+  isKoreanKey = false,
 ): boolean {
   const trimmed = value.trim();
   if (trimmed.length < 6) return true;
-  if (/^REDACTED$/i.test(trimmed) || /\[REDACTED_/i.test(trimmed)) return true;
+  if (EXACT_REDACTED_RE.test(trimmed)) return true;
   if (/^[xX*•#._-]+$/.test(trimmed)) return true;
   if (
-    /^<[^>]*>$/.test(trimmed) ||
-    /^\[[^\]]*\]$/.test(trimmed) ||
-    /^\([^)]*\)$/.test(trimmed) ||
+    SAFE_ANGLE_PLACEHOLDER_RE.test(trimmed) ||
+    /^\[(?:REDACTED|MASKED|HIDDEN|YOUR[ _-][^\]\r\n]*|PLACEHOLDER|EXAMPLE|SET[ _-][^\]\r\n]*|TODO|TBD)\]$/i.test(trimmed) ||
+    /^\((?:ask|see|rotated|hidden|masked|redacted|none|unset|optional|required|your\b)[^)\r\n]*\)$/i.test(trimmed) ||
     /^\$\{[^}]+\}$/.test(trimmed) ||
     /^\{\{[^}]+\}\}$/.test(trimmed) ||
     /^\$[A-Z_][A-Z0-9_]*$/.test(trimmed) ||
@@ -205,15 +361,15 @@ function isPlaceholderSecretValue(
   if (PLACEHOLDER_EXACT.has(lower)) return true;
   if (/^(?:your|my|insert|enter|replace)[_-]/i.test(trimmed)) return true;
   if (INSTRUCTION_PROSE_RE.test(trimmed)) return true;
-  if (wasQuoted) {
-    // Plain instructional sentence with >= 3 space-separated words and no digits or secret symbols
-    const words = trimmed.split(/\s+/);
-    if (words.length >= 3 && words.every((w) => /^[A-Za-z]+$/.test(w))) return true;
-  } else if (separator.includes(":")) {
-    // Unquoted colon prose like "Password: see the wiki" or "password: ask the admin in Slack"
+  if (isKoreanKey && KO_PLACEHOLDER_RE.test(trimmed)) return true;
+
+  if (!wasQuoted && separator.includes(":")) {
+    // Only treat unquoted colon tail as prose if the captured word itself is a known instruction/prose word
+    // (NOT arbitrary high-entropy alphabetic passwords like "SuperSecretAlphaPass for staging").
     const startsWithProseTail = /^[ \t]+[A-Za-z가-힣]/.test(trailingRestOfLine);
-    const plainWord = /^[A-Za-z]+$/.test(trimmed);
-    if (startsWithProseTail && plainWord) return true;
+    if (startsWithProseTail && (PROSE_FIRST_WORD_RE.test(trimmed) || (isKoreanKey && /[가-힣]/.test(trimmed)))) {
+      return true;
+    }
   }
   return false;
 }
@@ -262,28 +418,45 @@ function isPrintableAsciiOrUtf8(s: string): boolean {
   return printable / s.length >= 0.9;
 }
 
-function findCredentialAssignments(text: string): Array<{ full: string; value: string }> {
-  const out: Array<{ full: string; value: string }> = [];
-  CRED_ASSIGNMENT_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = CRED_ASSIGNMENT_RE.exec(text)) !== null) {
-    const sep = m[3];
-    const dq = m[4];
-    const sq = m[5];
-    const bare = m[6];
-    const wasQuoted = dq !== undefined || sq !== undefined;
-    const value = dq ?? sq ?? bare ?? "";
-    const endIdx = m.index + m[0].length;
-    const nlIdx = text.indexOf("\n", endIdx);
-    const trailing = text.slice(endIdx, nlIdx === -1 ? text.length : nlIdx);
-    if (isPlaceholderSecretValue(value, sep, trailing, wasQuoted)) continue;
-    out.push({ full: m[0], value });
+function runPemPatterns(text: string): boolean {
+  if (text.includes("-----END ")) {
+    PEM_CLOSED_RE.lastIndex = 0;
+    if (PEM_CLOSED_RE.test(text)) return true;
   }
+  PEM_TRUNC_RE.lastIndex = 0;
+  if (PEM_TRUNC_RE.test(text)) return true;
+  PEM_END_ORPHAN_RE.lastIndex = 0;
+  return PEM_END_ORPHAN_RE.test(text);
+}
+
+function findCredentialAssignments(text: string): Array<{ full: string; value: string; isKorean: boolean }> {
+  const out: Array<{ full: string; value: string; isKorean: boolean }> = [];
+
+  const scan = (re: RegExp, isKorean: boolean) => {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const sep = m[3];
+      const dq = m[4];
+      const sq = m[5];
+      const bare = m[6];
+      const wasQuoted = dq !== undefined || sq !== undefined;
+      const value = dq ?? sq ?? bare ?? "";
+      const endIdx = m.index + m[0].length;
+      const trailing = text.slice(endIdx, endIdx + 32);
+      if (isPlaceholderSecretValue(value, sep, trailing, wasQuoted, isKorean)) continue;
+      out.push({ full: m[0], value, isKorean });
+    }
+  };
+
+  scan(CRED_ASSIGNMENT_RE, false);
+  scan(KO_CRED_ASSIGNMENT_RE, true);
   return out;
 }
 
 function matchesRawSecretOrCard(decoded: string): string | null {
   for (const p of API_KEY_PATTERNS) {
+    if (p.regex === PEM_CLOSED_RE && !decoded.includes("-----END ")) continue;
     p.regex.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = p.regex.exec(decoded)) !== null) {
@@ -301,20 +474,22 @@ function matchesRawSecretOrCard(decoded: string): string | null {
   return null;
 }
 
-/** Detects Base64- and URL-encoded secrets while ignoring data:image/ URIs and ordinary text. */
+/** Detects Base64-, Base64URL-, and URL-encoded secrets while ignoring genuine image data URIs. */
 function detectObfuscatedSecrets(text: string): SensitiveHit[] {
   const hits: SensitiveHit[] = [];
   const seen = new Set<string>();
-  const cleaned = text.replace(/data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+/gi, " ");
+  const cleaned = text.replace(/data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=_-]+/gi, (uri) =>
+    isGenuineImageDataUri(uri) ? " " : uri.slice(uri.indexOf(",") + 1),
+  );
 
   BASE64_CANDIDATE_RE.lastIndex = 0;
   let bm: RegExpExecArray | null;
   while ((bm = BASE64_CANDIDATE_RE.exec(cleaned)) !== null) {
     const token = bm[0];
     if (seen.has(token)) continue;
-    const decoded = safeDecodeBase64(token);
+    const decoded = decodeBase64Flexible(token);
     if (!decoded || !isPrintableAsciiOrUtf8(decoded)) continue;
-    const found = matchesRawSecretOrCard(stripZeroWidth(decoded));
+    const found = matchesRawSecretOrCard(normalizeForScan(decoded));
     if (found) {
       seen.add(token);
       hits.push({
@@ -330,10 +505,10 @@ function detectObfuscatedSecrets(text: string): SensitiveHit[] {
   let um: RegExpExecArray | null;
   while ((um = URL_ENC_CANDIDATE_RE.exec(cleaned)) !== null) {
     const token = um[0];
-    if (!token.includes("%") || seen.has(token)) continue;
+    if (!/%[0-9A-Fa-f]{2}/.test(token) || seen.has(token)) continue;
     try {
       const decoded = decodeURIComponent(token);
-      const found = matchesRawSecretOrCard(stripZeroWidth(decoded));
+      const found = matchesRawSecretOrCard(normalizeForScan(decoded));
       if (found) {
         seen.add(token);
         hits.push({
@@ -363,6 +538,11 @@ export function maskSensitiveEvidence(hit: SensitiveHit): string {
     const tail = digits.slice(-2);
     return `phone ***-****-**${tail} (${digits.length} digits)`;
   }
+  if (hit.ruleId === "PII_KOREAN_RRN") {
+    const digits = hit.match.replace(/\D/g, "");
+    const tail = digits.slice(-2);
+    return `rrn ******-*****${tail} (${digits.length} digits)`;
+  }
   if (hit.kind === "secret") {
     const len = hit.match.length;
     if (len <= 6) return `***(${len} chars)`;
@@ -371,12 +551,12 @@ export function maskSensitiveEvidence(hit: SensitiveHit): string {
   return hit.match;
 }
 
-/** Scans text for common secrets, obfuscated tokens, Luhn-validated cards, phones, and confidential markers. */
+/** Scans text for common secrets, obfuscated tokens, Luhn-validated cards, phones, RRNs, and confidential markers. */
 export function detectSensitiveItems(text: string): SensitiveHit[] {
   const hits: SensitiveHit[] = [];
   if (!text) return hits;
 
-  const normalized = stripZeroWidth(text);
+  const normalized = normalizeForScan(text);
   const seen = new Set<string>();
   const matchedValues = new Set<string>();
   const pushUnique = (hit: SensitiveHit) => {
@@ -387,6 +567,7 @@ export function detectSensitiveItems(text: string): SensitiveHit[] {
   };
 
   for (const p of API_KEY_PATTERNS) {
+    if (p.regex === PEM_CLOSED_RE && !normalized.includes("-----END ")) continue;
     p.regex.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = p.regex.exec(normalized)) !== null) {
@@ -401,13 +582,15 @@ export function detectSensitiveItems(text: string): SensitiveHit[] {
     pushUnique(ob);
   }
 
-  // Mask-out already matched PEM blocks before running credential assignment regex to avoid double-hits inside keys.
-  const withoutPem = normalized.replace(PEM_BLOCK_RE, " ");
+  // Strip already matched PEM blocks before running credential assignment regex to avoid double-hits inside keys.
+  const withoutPem = runPemPatterns(normalized)
+    ? normalized.replace(PEM_CLOSED_RE, " ").replace(PEM_TRUNC_RE, " ")
+    : normalized;
   for (const ca of findCredentialAssignments(withoutPem)) {
-    if (matchedValues.has(ca.value)) continue;
+    if (matchedValues.has(ca.value) || matchedValues.has(ca.full)) continue;
     pushUnique({
       ruleId: "SECRET_ENV_ASSIGNMENT",
-      label: "Credential / env assignment",
+      label: ca.isKorean ? "Korean credential assignment" : "Credential / env assignment",
       match: ca.value,
       kind: "secret",
     });
@@ -422,10 +605,22 @@ export function detectSensitiveItems(text: string): SensitiveHit[] {
     }
   }
 
+  RRN_PATTERN.lastIndex = 0;
+  let rm: RegExpExecArray | null;
+  while ((rm = RRN_PATTERN.exec(normalized)) !== null) {
+    const yy = Number(rm[1]);
+    const mm = Number(rm[2]);
+    const dd = Number(rm[3]);
+    const gd = Number(rm[4]);
+    if (isValidRrnDate(yy, mm, dd, gd)) {
+      pushUnique({ ruleId: "PII_KOREAN_RRN", label: "Korean Resident Registration Number (RRN format)", match: rm[0], kind: "pii" });
+    }
+  }
+
   PHONE_PATTERN.lastIndex = 0;
   let pm: RegExpExecArray | null;
   while ((pm = PHONE_PATTERN.exec(normalized)) !== null) {
-    pushUnique({ ruleId: "PII_PHONE_NUMBER", label: "Personal mobile phone number", match: pm[0], kind: "pii" });
+    pushUnique({ ruleId: "PII_PHONE_NUMBER", label: "Korean mobile phone number", match: pm[0], kind: "pii" });
   }
 
   for (const rx of STRATEGY_MARKERS) {
@@ -457,56 +652,67 @@ export function stripOuidParams(text: string): { cleaned: string; removedCount: 
   return { cleaned, removedCount };
 }
 
-/** Replaces detected secrets, obfuscated tokens, credential values, and PII tokens with deterministic placeholders. */
-export function redactSensitiveText(text: string): { redacted: string; count: number } {
-  let out = stripZeroWidth(text);
+function redactOnePass(input: string): { redacted: string; count: number } {
+  let out = normalizeForScan(input);
   let count = 0;
 
   // 1. Specific token & full-block PEM patterns first
   for (const p of API_KEY_PATTERNS) {
+    if (p.regex === PEM_CLOSED_RE && !out.includes("-----END ")) continue;
     p.regex.lastIndex = 0;
     out = out.replace(p.regex, (match) => {
       if (p.validate && !p.validate(match)) return match;
       count += 1;
-      return `[REDACTED_${p.ruleId}]`;
+      return p.replaceValueOnly ? p.replaceValueOnly(match) : `[REDACTED_${p.ruleId}]`;
     });
   }
 
-  // 2. Obfuscated Base64 / URL-encoded secrets BEFORE generic assignment replacement
-  //    so `token=<b64>` collapses cleanly without dangling '=' padding.
-  for (const ob of detectObfuscatedSecrets(out)) {
-    if (out.includes(ob.match)) {
-      out = out.split(ob.match).join("[REDACTED_SECRET_OBFUSCATED_ENCODING]");
+  // 2. Obfuscated Base64 / Base64URL / URL-encoded secrets (single-pass replacement, O(N))
+  const obHits = detectObfuscatedSecrets(out);
+  if (obHits.length > 0) {
+    const obSet = new Set(obHits.map((h) => h.match));
+    const replacer = (tok: string) => {
+      if (!obSet.has(tok)) return tok;
       count += 1;
-    }
+      return "[REDACTED_SECRET_OBFUSCATED_ENCODING]";
+    };
+    out = out.replace(BASE64_CANDIDATE_RE, replacer);
+    out = out.replace(URL_ENC_CANDIDATE_RE, (tok) => {
+      if (!obSet.has(tok)) return tok;
+      count += 1;
+      return "[REDACTED_SECRET_OBFUSCATED_ENCODING]";
+    });
   }
 
-  // 3. Credential key-value / env / JSON assignments (replaces ONLY the value, preserving quotes & structure)
-  CRED_ASSIGNMENT_RE.lastIndex = 0;
-  out = out.replace(
-    CRED_ASSIGNMENT_RE,
-    (
-      full: string,
-      keyQuote: string,
-      keyName: string,
-      sep: string,
-      dqVal: string | undefined,
-      sqVal: string | undefined,
-      bareVal: string | undefined,
-      offset: number,
-      source: string,
-    ) => {
-      const wasQuoted = dqVal !== undefined || sqVal !== undefined;
-      const value = dqVal ?? sqVal ?? bareVal ?? "";
-      const endIdx = offset + full.length;
-      const nlIdx = source.indexOf("\n", endIdx);
-      const trailing = source.slice(endIdx, nlIdx === -1 ? source.length : nlIdx);
-      if (isPlaceholderSecretValue(value, sep, trailing, wasQuoted)) return full;
-      count += 1;
-      const valQuote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : "";
-      return `${keyQuote}${keyName}${keyQuote}${sep}${valQuote}[REDACTED_SECRET_ENV_ASSIGNMENT]${valQuote}`;
-    },
-  );
+  // 3. Credential key-value / env / JSON / Korean assignments (replaces ONLY the value, preserving quotes & structure)
+  const replaceAssign = (re: RegExp, isKorean: boolean) => {
+    re.lastIndex = 0;
+    out = out.replace(
+      re,
+      (
+        full: string,
+        keyQuote: string,
+        keyName: string,
+        sep: string,
+        dqVal: string | undefined,
+        sqVal: string | undefined,
+        bareVal: string | undefined,
+        offset: number,
+        source: string,
+      ) => {
+        const wasQuoted = dqVal !== undefined || sqVal !== undefined;
+        const value = dqVal ?? sqVal ?? bareVal ?? "";
+        const endIdx = offset + full.length;
+        const trailing = source.slice(endIdx, endIdx + 32);
+        if (isPlaceholderSecretValue(value, sep, trailing, wasQuoted, isKorean)) return full;
+        count += 1;
+        const valQuote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : "";
+        return `${keyQuote}${keyName}${keyQuote}${sep}${valQuote}[REDACTED_SECRET_ENV_ASSIGNMENT]${valQuote}`;
+      },
+    );
+  };
+  replaceAssign(CRED_ASSIGNMENT_RE, false);
+  replaceAssign(KO_CRED_ASSIGNMENT_RE, true);
 
   // 4. Luhn-valid payment card numbers
   CARD_CANDIDATE_PATTERN.lastIndex = 0;
@@ -517,7 +723,15 @@ export function redactSensitiveText(text: string): { redacted: string; count: nu
     return "[REDACTED_CARD_NUMBER]";
   });
 
-  // 5. Personal mobile phone numbers
+  // 5. Korean Resident Registration Numbers (RRN)
+  RRN_PATTERN.lastIndex = 0;
+  out = out.replace(RRN_PATTERN, (match, yy, mm, dd, gd) => {
+    if (!isValidRrnDate(Number(yy), Number(mm), Number(dd), Number(gd))) return match;
+    count += 1;
+    return "[REDACTED_KOREAN_RRN]";
+  });
+
+  // 6. Korean mobile phone numbers
   PHONE_PATTERN.lastIndex = 0;
   out = out.replace(PHONE_PATTERN, () => {
     count += 1;
@@ -527,37 +741,210 @@ export function redactSensitiveText(text: string): { redacted: string; count: nu
   return { redacted: out, count };
 }
 
-/** Extracts a bare email address from raw text or RFC 5322 display-name form (`Me <me@acme.com>`). */
-export function extractEmailAddress(raw: string): string {
-  const trimmed = raw.trim();
-  const angleMatch = trimmed.match(/<([^<>\s]+@[^<>\s]+)>/);
-  const candidate = (angleMatch ? angleMatch[1] : trimmed)
-    .replace(/^["'<(\s]+/, "")
-    .replace(/[>"'.,;)\s]+$/, "")
-    .toLowerCase();
-  const addrMatch = candidate.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/);
-  return addrMatch ? addrMatch[0] : candidate;
+/** Replaces detected secrets, obfuscated tokens, credential values, and PII tokens idempotently (bounded fixed-point). */
+export function redactSensitiveText(text: string): { redacted: string; count: number } {
+  let current = text;
+  let total = 0;
+  for (let pass = 0; pass < 3; pass += 1) {
+    const res = redactOnePass(current);
+    total += res.count;
+    if (res.count === 0 || res.redacted === current) {
+      return { redacted: res.redacted, count: total };
+    }
+    current = res.redacted;
+  }
+  return { redacted: current, count: total };
 }
 
-/** Extracts normalized lowercase domain from plain or RFC 5322 display-name email addresses. */
+/** Sanitizes every user-visible field of a Finding so no raw secret/PII/ouid ever enters receipts, PNG cards, or localStorage. */
+export function sanitizeFinding(f: Finding): Finding {
+  const clean = (s: string) => stripOuidParams(redactSensitiveText(s).redacted).cleaned;
+  return {
+    ...f,
+    title: clean(f.title),
+    evidence: clean(f.evidence),
+    explanation: clean(f.explanation),
+    suggestedFix: clean(f.suggestedFix),
+  };
+}
+
+function canonicalDomain(domain: string): string {
+  const trimmed = domain.trim().replace(/^[.]+|[>"'.,;)\s]+$/g, "").toLowerCase();
+  if (!trimmed) return "";
+  try {
+    return new URL(`http://${trimmed}`).hostname.toLowerCase();
+  } catch {
+    return trimmed;
+  }
+}
+
+/** Normalizes an org domain (strips scheme, local-part, path, trailing punctuation; converts IDN to Punycode ASCII). */
+export function normalizeDomain(raw: string): string {
+  const cleaned = stripZeroWidth(raw)
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/^.*@/, "")
+    .split(/[/?#]/)[0];
+  return canonicalDomain(cleaned);
+}
+
+/** Extracts a bare email address from raw text or RFC 5322 display-name form (`Me <me@acme.com>`). */
+export function extractEmailAddress(raw: string): string {
+  const cleaned = stripZeroWidth(raw).trim();
+  const angleMatches = [...cleaned.matchAll(/<([^<>\s]+@[^<>\s]+)>/g)];
+  const candidate = (angleMatches.length > 0 ? angleMatches[angleMatches.length - 1][1] : cleaned)
+    .replace(/^["'<(\s]+/, "")
+    .replace(/[>"'.,;)\s]+$/, "");
+  const addrMatch = candidate.match(/[^\s"'<>@,;:]+@[^\s"'<>@,;:]+/);
+  if (!addrMatch) return "";
+  const at = addrMatch[0].lastIndexOf("@");
+  const local = addrMatch[0].slice(0, at);
+  const dom = canonicalDomain(addrMatch[0].slice(at + 1));
+  return dom ? `${local.toLowerCase()}@${dom}` : "";
+}
+
+/** Extracts normalized lowercase Punycode domain from plain or RFC 5322 display-name email addresses. */
 export function extractEmailDomain(email: string): string {
   const addr = extractEmailAddress(email);
   const at = addr.lastIndexOf("@");
   if (at === -1 || at === addr.length - 1) return "";
-  return addr.slice(at + 1).replace(/[>"'.,;)\s]+$/, "");
+  return canonicalDomain(addr.slice(at + 1));
 }
 
-/** Extracts all normalized email addresses from comma, semicolon, newline, or RFC 5322 display-name lists. */
-export function parseEmails(raw: string): string[] {
-  const matches = raw.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g);
-  if (!matches) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const m of matches) {
-    const clean = m.toLowerCase().replace(/[>"'.,;)\s]+$/, "");
-    if (seen.has(clean)) continue;
-    seen.add(clean);
-    out.push(clean);
+export interface SenderAnalysis {
+  valid: boolean;
+  address: string;
+  domain: string;
+  multipleDetected: boolean;
+  reason?: string;
+}
+
+/** Strict single-mailbox analyzer for From/sender field (blocks multi-`<>` & multi-address spoofing). */
+export function analyzeSenderField(raw: string): SenderAnalysis {
+  const cleaned = stripZeroWidth(raw).trim();
+  if (!cleaned) return { valid: false, address: "", domain: "", multipleDetected: false, reason: "empty" };
+  const openAngles = (cleaned.match(/</g) ?? []).length;
+  const closeAngles = (cleaned.match(/>/g) ?? []).length;
+  const angleBlocks = [...cleaned.matchAll(/<([^<>]+)>/g)];
+  if (angleBlocks.length > 1 || openAngles > 1 || closeAngles > 1 || openAngles !== closeAngles) {
+    return { valid: false, address: "", domain: "", multipleDetected: true, reason: "multiple or nested angle-bracket blocks" };
   }
+  const parsed = parseRecipientList(cleaned);
+  if (parsed.addresses.length > 1) {
+    return { valid: false, address: "", domain: "", multipleDetected: true, reason: "multiple addresses in sender" };
+  }
+  if (parsed.addresses.length === 0 || parsed.unparseable.length > 0) {
+    return { valid: false, address: "", domain: "", multipleDetected: false, reason: "invalid mailbox syntax" };
+  }
+  const addr = parsed.addresses[0];
+  const dom = extractEmailDomain(addr);
+  return { valid: Boolean(dom && dom.includes(".")), address: addr, domain: dom, multipleDetected: false };
+}
+
+function splitMailboxTokens(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  let angleDepth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '"' && raw[i - 1] !== "\\") {
+      inQuotes = !inQuotes;
+      cur += ch;
+    } else if (!inQuotes && ch === "<") {
+      angleDepth += 1;
+      cur += ch;
+    } else if (!inQuotes && ch === ">") {
+      angleDepth = Math.max(0, angleDepth - 1);
+      cur += ch;
+    } else if (!inQuotes && angleDepth === 0 && (ch === "," || ch === ";" || ch === "\n" || ch === "\r")) {
+      const t = cur.trim();
+      if (t) out.push(t);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  const tail = cur.trim();
+  if (tail) out.push(tail);
   return out;
+}
+
+export interface ParsedRecipients {
+  addresses: string[];
+  unparseable: string[];
+}
+
+/**
+ * RFC 5322-aware recipient parser supporting quoted display names (`"ceo@northwind.example" <attacker@evil.com>`),
+ * Unicode/IDN domains (converted to Punycode ASCII), and reporting unparseable entries instead of silently dropping them.
+ */
+export function parseRecipientList(raw: string): ParsedRecipients {
+  const cleaned = stripZeroWidth(raw);
+  const tokens = splitMailboxTokens(cleaned);
+  const addresses: string[] = [];
+  const unparseable: string[] = [];
+  const seen = new Set<string>();
+
+  for (const tok of tokens) {
+    const angleMatches = [...tok.matchAll(/<([^<>]+)>/g)];
+    let target = "";
+    if (angleMatches.length > 1) {
+      unparseable.push(tok);
+      continue;
+    } else if (angleMatches.length === 1) {
+      target = angleMatches[0][1].trim();
+    } else {
+      // Strip leading quoted display name ONLY if followed by whitespace + mailbox
+      const withoutLeadingQuoted = tok.replace(/^"(?:[^"\\]|\\.)*"\s+/, "").trim();
+      // If whitespace-separated bare addresses remain, treat each separately
+      const subParts = withoutLeadingQuoted.split(/\s+/).filter(Boolean);
+      if (subParts.length > 1 && subParts.every((s) => s.includes("@"))) {
+        for (const sp of subParts) {
+          const cleanSp = sp.replace(/^["'<(\s]+|[>"'.,;)\s]+$/g, "");
+          const at = cleanSp.lastIndexOf("@");
+          if (at <= 0 || at === cleanSp.length - 1) {
+            unparseable.push(sp);
+            continue;
+          }
+          const dom = canonicalDomain(cleanSp.slice(at + 1));
+          if (!dom || !dom.includes(".")) {
+            unparseable.push(sp);
+            continue;
+          }
+          const addr = `${cleanSp.slice(0, at).toLowerCase()}@${dom}`;
+          if (!seen.has(addr)) {
+            seen.add(addr);
+            addresses.push(addr);
+          }
+        }
+        continue;
+      }
+      target = withoutLeadingQuoted.replace(/^["'<(\s]+|[>"'.,;)\s]+$/g, "");
+    }
+
+    const at = target.lastIndexOf("@");
+    if (at <= 0 || at === target.length - 1 || /\s/.test(target.slice(at + 1))) {
+      unparseable.push(tok);
+      continue;
+    }
+    const local = target.slice(0, at).trim();
+    const dom = canonicalDomain(target.slice(at + 1));
+    if (!local || !dom || !dom.includes(".")) {
+      unparseable.push(tok);
+      continue;
+    }
+    const addr = `${local.toLowerCase()}@${dom}`;
+    if (!seen.has(addr)) {
+      seen.add(addr);
+      addresses.push(addr);
+    }
+  }
+
+  return { addresses, unparseable };
+}
+
+/** Backwards-compatible wrapper returning normalized parsed email addresses. */
+export function parseEmails(raw: string): string[] {
+  return parseRecipientList(raw).addresses;
 }

@@ -1,4 +1,4 @@
-// One-shot runner for the fresh 20-case unseen suite (eval/guardian_p1_fresh20.json).
+// One-shot runner for the internal post-freeze 20-case check set (NOT blind or independent).
 // Uses runtime-assembled synthetic tokens so zero secret-looking strings sit in the repo.
 // Never tune secrets.ts against this file; report raw un-tuned results honestly.
 
@@ -78,10 +78,10 @@ for (const c of suite.cases) {
 }
 
 const md = [
-  "# Before You Send 2.0 — Fresh 20-Case Un-Tuned Check Results",
+  "# Before You Send 2.0 — Internal Post-Freeze 20-Case Check Results (Not Blind / Not Independent)",
   "",
-  "> Run **once** after freezing `lib/guardian/secrets.ts` (zero post-hoc tuning).",
-  "> Caveat: still authored within the same repo session; independent external red-teaming remains recommended.",
+  "> Self-authored internal post-freeze check set (email secrets only), run **once** after freezing `lib/guardian/secrets.ts` (zero post-hoc tuning).",
+  "> **NOT** a blind or independent external evaluation; independent red-team scoring remains pending.",
   "",
   `- **Total:** ${suite.cases.length} (\`10\` risky, \`10\` benign)`,
   `- **TP:** ${tp} | **TN:** ${tn} | **FP:** ${fp} | **FN:** ${fn}`,

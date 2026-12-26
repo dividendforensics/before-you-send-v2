@@ -1,7 +1,41 @@
 // Deterministic Contest Submission, Duplicate-Entry & Deadline Gate ($0 offline engine).
 
 import { canonicalStringify, sha256Hex } from "./sha256.ts";
+import {
+  detectSensitiveItems,
+  maskSensitiveEvidence,
+  redactSensitiveText,
+  sanitizeFinding,
+  stripOuidParams,
+  stripZeroWidth,
+} from "./secrets.ts";
+import { parseStrictIsoTimestamp } from "./time.ts";
 import { SCOPE_BOUNDARY_NOTICE, type Finding, type GateDecision, type GuardianReport, type SubmissionGateInput } from "./types.ts";
+
+const GENERIC_PATH_SEGMENTS = new Set([
+  "hackathons",
+  "hackathon",
+  "contests",
+  "contest",
+  "challenges",
+  "challenge",
+  "events",
+  "event",
+  "bounties",
+  "projects",
+  "project",
+  "build",
+  "overview",
+  "rules",
+  "resources",
+  "submissions",
+  "project-gallery",
+  "details",
+  "prizes",
+  "discussions",
+  "updates",
+  "schedule",
+]);
 
 function decisionOf(findings: Finding[]): GateDecision {
   if (findings.some((f) => f.severity === "block")) return "HOLD";
@@ -9,9 +43,10 @@ function decisionOf(findings: Finding[]): GateDecision {
   return "CLEAR";
 }
 
-function splitList(raw: string): string[] {
+function splitList(raw: string, preserveCommas = false): string[] {
+  const sep = preserveCommas ? /[\n;]+/ : /[\n,;]+/;
   return raw
-    .split(/[\n,;]+/)
+    .split(sep)
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -21,13 +56,40 @@ function normalizeName(name: string): string {
 }
 
 function normalizeCompId(raw: string): string {
-  return raw
+  let s = stripZeroWidth(raw)
     .trim()
+    .replace(/^["'<(\s]+|[>"'.,;)\s]+$/g, "");
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    // keep raw if malformed percent-encoding
+  }
+  s = s
     .toLowerCase()
-    .replace(/^https?:\/\//, "")
-    .replace(/^www\./, "")
-    .replace(/[?#].*$/, "")
-    .replace(/\/+$/, "");
+    .replace(/^(?:https?:)?\/\//, "")
+    .replace(/^(?:www|m|mobile)\./, "");
+  // Strip default HTTP/HTTPS ports (:80 / :443)
+  s = s.replace(/^([^/?#]+):(?:80|443)(?=\/|$)/, "$1");
+  // Preserve ID-bearing query params (id, competition, event), strip tracking query/fragment
+  const qIdx = s.indexOf("?");
+  if (qIdx !== -1) {
+    const base = s.slice(0, qIdx);
+    const query = s.slice(qIdx + 1).split("#")[0];
+    const kept = query
+      .split("&")
+      .filter((kv) => /^(?:id|competition|event|hack|slug)=/i.test(kv))
+      .sort();
+    s = kept.length > 0 ? `${base}?${kept.join("&")}` : base;
+  } else {
+    s = s.split("#")[0];
+  }
+  s = s.replace(/\/+/g, "/").replace(/\/+$/, "");
+  // Strip common portal tab suffixes (/overview, /rules, /submissions, etc.)
+  s = s.replace(
+    /\/(?:overview|rules|resources|submissions|project-gallery|projects|details|prizes|discussions|updates|schedule)$/,
+    "",
+  );
+  return s;
 }
 
 function findRecordSeparatorColon(entry: string): number {
@@ -36,9 +98,9 @@ function findRecordSeparatorColon(entry: string): number {
   if (protoMatch) start = protoMatch[0].length;
   for (let i = start; i < entry.length; i += 1) {
     if (entry[i] !== ":") continue;
-    // Skip URL port numbers (e.g., https://host:8080/path)
     const after = entry.slice(i + 1);
-    if (/^\d+(?:\/|$|\?)/.test(after)) continue;
+    // Skip URL port numbers (e.g. https://host:443/path or https://host:8080:Proj)
+    if (/^\d+(?:\/|$|\?|:)/.test(after)) continue;
     return i;
   }
   return -1;
@@ -46,54 +108,195 @@ function findRecordSeparatorColon(entry: string): number {
 
 function parseExistingIdRecords(raw: string): Array<{ compId: string; project: string; raw: string }> {
   return splitList(raw).map((entry) => {
-    const colon = findRecordSeparatorColon(entry);
+    const trimmed = entry.trim();
+    if (/^urn:/i.test(trimmed)) {
+      const lastColon = trimmed.lastIndexOf(":");
+      if (lastColon > 4 && !/^\d+$/.test(trimmed.slice(lastColon + 1))) {
+        return {
+          compId: normalizeCompId(trimmed.slice(0, lastColon)),
+          project: trimmed.slice(lastColon + 1).trim(),
+          raw: entry,
+        };
+      }
+      return { compId: normalizeCompId(trimmed), project: "", raw: entry };
+    }
+    const colon = findRecordSeparatorColon(trimmed);
     if (colon > 0) {
       return {
-        compId: normalizeCompId(entry.slice(0, colon)),
-        project: entry.slice(colon + 1).trim(),
+        compId: normalizeCompId(trimmed.slice(0, colon)),
+        project: trimmed.slice(colon + 1).trim(),
         raw: entry,
       };
     }
-    return { compId: normalizeCompId(entry), project: "", raw: entry };
+    return { compId: normalizeCompId(trimmed), project: "", raw: entry };
   });
 }
 
 function idsMatch(targetCompId: string, existingCompId: string): boolean {
   if (!targetCompId || !existingCompId) return false;
   if (targetCompId === existingCompId) return true;
-  // Extract exact UUID tokens if present in URLs/slugs
   const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
   const u1 = targetCompId.match(uuidRe)?.[0];
   const u2 = existingCompId.match(uuidRe)?.[0];
   if (u1 && u2) return u1 === u2;
-  // Match exact path segment equality ONLY when one is a URL and the other is a full slug/UUID token
-  const segs1 = targetCompId.split("/").filter((s) => s.length >= 8);
-  const segs2 = existingCompId.split("/").filter((s) => s.length >= 8);
+
+  const segs1 = targetCompId.split("/").filter((s) => s.length >= 4 && !GENERIC_PATH_SEGMENTS.has(s));
+  const segs2 = existingCompId.split("/").filter((s) => s.length >= 4 && !GENERIC_PATH_SEGMENTS.has(s));
   if (targetCompId.includes("/") && !existingCompId.includes("/") && segs1.includes(existingCompId)) return true;
   if (existingCompId.includes("/") && !targetCompId.includes("/") && segs2.includes(targetCompId)) return true;
+  // Two URLs on same host sharing an identical meaningful slug segment (excluding year-only tokens)
+  if (targetCompId.includes("/") && existingCompId.includes("/")) {
+    const h1 = targetCompId.split("/")[0];
+    const h2 = existingCompId.split("/")[0];
+    if (h1 === h2) {
+      const s1 = segs1.slice(1);
+      const s2 = new Set(segs2.slice(1));
+      if (s1.some((seg) => s2.has(seg) && !/^\d{4}$/.test(seg))) return true;
+    }
+  }
   return false;
 }
 
-export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIso?: string): GuardianReport {
+/** Shared canonical payload shape for deterministic client/server SHA-256 parity. */
+export function normalizeSubmissionInput(input: SubmissionGateInput): SubmissionGateInput {
+  return {
+    competitionName: input.competitionName ?? "",
+    competitionId: input.competitionId ?? "",
+    existingSubmissions: input.existingSubmissions ?? "",
+    existingSubmissionIds: input.existingSubmissionIds ?? "",
+    maxEntriesPerPerson: input.maxEntriesPerPerson,
+    nowIso: input.nowIso ?? "",
+    buildWindowStartIso: input.buildWindowStartIso ?? "",
+    deadlineIso: input.deadlineIso ?? "",
+    preKickoffCodeRule: input.preKickoffCodeRule ?? "unknown",
+    candidateCommitCountBeforeKickoff: input.candidateCommitCountBeforeKickoff,
+    youtubeTitle: input.youtubeTitle ?? "",
+    youtubeDescription: input.youtubeDescription ?? "",
+    requiredHashtag: input.requiredHashtag ?? "",
+    hashtagAtStart: Boolean(input.hashtagAtStart),
+    videoDurationSec: input.videoDurationSec,
+    maxVideoSec: input.maxVideoSec,
+    freeCreditExpiryIso: input.freeCreditExpiryIso ?? "",
+    judgingEndIso: input.judgingEndIso ?? "",
+    hasLicense: Boolean(input.hasLicense),
+  };
+}
+
+export function evaluateSubmissionGate(rawInput: SubmissionGateInput, nowOverrideIso?: string): GuardianReport {
+  const input = normalizeSubmissionInput(rawInput);
   const findings: Finding[] = [];
   const uninspectedNotice: string[] = [
     "Does not log into Devpost, HackQuest, Builder Center, or YouTube; checks only the rules and metadata provided here.",
   ];
-  const checkedAt = nowOverrideIso ?? (input.nowIso.trim() || new Date().toISOString());
-  const nowMs = Date.parse(checkedAt);
   const inputSha256 = sha256Hex(canonicalStringify(input));
+
+  // 0. Empty-form guard
+  if (
+    !input.competitionName.trim() &&
+    !input.competitionId.trim() &&
+    !input.deadlineIso.trim() &&
+    !input.youtubeTitle.trim() &&
+    !input.youtubeDescription.trim()
+  ) {
+    findings.push({
+      id: "sub-empty",
+      workflow: "submission",
+      ruleId: "SUBMISSION_EMPTY_INPUT",
+      severity: "warn",
+      title: "Empty submission form — nothing to inspect",
+      evidence: "competitionName, competitionId, deadlineIso, youtubeTitle, and youtubeDescription are empty",
+      explanation: "Running a check on a blank submission form cannot confirm eligibility or deadline safety.",
+      suggestedFix: "Fill in competition metadata or click Load realistic incident example.",
+      autoFixable: false,
+      fieldPath: "competitionId",
+    });
+    return {
+      workflow: "submission",
+      gateDecision: decisionOf(findings),
+      findings: findings.map(sanitizeFinding),
+      redactedOrFixedPayload: "",
+      uninspectedNotice,
+      checkedAt: nowOverrideIso ?? new Date().toISOString(),
+      inputSha256,
+      engineMode: "deterministic-offline ($0)",
+      scopeNotice: SCOPE_BOUNDARY_NOTICE,
+    };
+  }
+
+  const effectiveNowRaw = nowOverrideIso ?? (input.nowIso.trim() || new Date().toISOString());
+  const nowParsed = parseStrictIsoTimestamp(effectiveNowRaw);
+  const checkedAt = effectiveNowRaw;
 
   let fixedTitle = input.youtubeTitle;
   let fixedDesc = input.youtubeDescription;
 
-  // 1. Duplicate entry check (matches by exact unique competition ID/URL/UUID segment even if display name differs, OR count >= max)
-  const existing = splitList(input.existingSubmissions);
-  const maxEntries = Number.isFinite(input.maxEntriesPerPerson) && input.maxEntriesPerPerson >= 1 ? Math.floor(input.maxEntriesPerPerson) : 1;
+  // 0.5 Scan ALL text fields for leaked secrets, PII, strategy markers & ouid params
+  const allText = [
+    input.competitionName,
+    input.competitionId,
+    input.existingSubmissions,
+    input.existingSubmissionIds,
+    input.youtubeTitle,
+    input.youtubeDescription,
+  ].join("\n");
+  const sensHits = detectSensitiveItems(allText);
+  let secIdx = 0;
+  for (const hit of sensHits) {
+    secIdx += 1;
+    if (hit.kind === "url_param") {
+      findings.push({
+        id: `sub-ouid-${secIdx}`,
+        workflow: "submission",
+        ruleId: "SUBMISSION_OUID_PARAM",
+        severity: "warn",
+        title: hit.label,
+        evidence: "ouid query parameter present",
+        explanation: "Submission URLs or descriptions contain an unnecessary Google account identifier parameter.",
+        suggestedFix: "Remove the ouid query parameter before publishing.",
+        autoFixable: true,
+        fieldPath: "youtubeDescription",
+      });
+      continue;
+    }
+    findings.push({
+      id: `sub-sec-${secIdx}`,
+      workflow: "submission",
+      ruleId: "SUBMISSION_SECRET_OR_PII",
+      severity: "block",
+      title: hit.label,
+      evidence: hit.kind === "secret" || hit.kind === "pii" ? maskSensitiveEvidence(hit) : hit.match,
+      explanation: "Submission titles, descriptions, or metadata must not contain credentials, API keys, PII, or internal markers.",
+      suggestedFix: "Redact the secret or personal identifier immediately and rotate it if published.",
+      autoFixable: hit.kind !== "strategy",
+      fieldPath: "youtubeDescription",
+    });
+  }
+  fixedTitle = stripOuidParams(redactSensitiveText(fixedTitle).redacted).cleaned;
+  fixedDesc = stripOuidParams(redactSensitiveText(fixedDesc).redacted).cleaned;
+
+  // 1. Numeric parameter sanity checks
+  const maxEntriesValid = Number.isFinite(input.maxEntriesPerPerson) && input.maxEntriesPerPerson >= 1;
+  const maxEntries = maxEntriesValid ? Math.floor(input.maxEntriesPerPerson) : 1;
+  if (!maxEntriesValid) {
+    findings.push({
+      id: "sub-bad-max-entries",
+      workflow: "submission",
+      ruleId: "SUBMISSION_INVALID_PARAM",
+      severity: "warn",
+      title: "Invalid maxEntriesPerPerson value — defaulting to 1",
+      evidence: `maxEntriesPerPerson=${String(input.maxEntriesPerPerson)}`,
+      explanation: "Entry cap must be a finite integer >= 1.",
+      suggestedFix: "Set maxEntriesPerPerson to a positive integer.",
+      autoFixable: false,
+      fieldPath: "maxEntriesPerPerson",
+    });
+  }
+
+  // 2. Duplicate entry check
+  const existing = splitList(input.existingSubmissions, true);
   const targetCompId = normalizeCompId(input.competitionId || "");
   const idRecords = parseExistingIdRecords(input.existingSubmissionIds || "");
-  const matchedIdRecords = targetCompId
-    ? idRecords.filter((rec) => idsMatch(targetCompId, rec.compId))
-    : [];
+  const matchedIdRecords = targetCompId ? idRecords.filter((rec) => idsMatch(targetCompId, rec.compId)) : [];
 
   if (matchedIdRecords.length > 0 && matchedIdRecords.length >= maxEntries) {
     findings.push({
@@ -106,6 +309,19 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
       explanation:
         "Even if the display name differs, this official competition unique ID already appears in your submission history and hits the entry cap.",
       suggestedFix: "Update the existing submission for this competition ID instead of creating or submitting a second project.",
+      autoFixable: false,
+      fieldPath: "competitionId",
+    });
+  } else if (!targetCompId && idRecords.length > 0) {
+    findings.push({
+      id: "sub-id-missing",
+      workflow: "submission",
+      ruleId: "SUBMISSION_COMPETITION_ID_MISSING",
+      severity: "warn",
+      title: "Competition ID omitted while prior submission IDs exist",
+      evidence: `existingIdsCount=${idRecords.length}`,
+      explanation: "Duplicate-entry deduplication cannot compare competition IDs when competitionId is blank.",
+      suggestedFix: "Enter the official competition URL, UUID, or slug.",
       autoFixable: false,
       fieldPath: "competitionId",
     });
@@ -138,81 +354,110 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
     });
   }
 
-  // 2. Timestamp validation & deadline checks
-  const checkInvalidTs = (field: string, value: string, severity: "block" | "warn") => {
-    if (!value.trim()) return;
-    if (Number.isNaN(Date.parse(value))) {
+  // 3. Strict ISO-8601 calendar & timezone validation + deadline checks
+  const checkStrictTs = (field: string, value: string, severity: "block" | "warn") => {
+    if (!value.trim()) return { ok: false as const, reason: "empty" as const };
+    const p = parseStrictIsoTimestamp(value);
+    if (!p.ok) {
       findings.push({
         id: `sub-bad-ts-${field}`,
         workflow: "submission",
-        ruleId: "SUBMISSION_INVALID_TIMESTAMP",
+        ruleId: p.reason === "missing_timezone" ? "SUBMISSION_AMBIGUOUS_TIMEZONE" : "SUBMISSION_INVALID_TIMESTAMP",
         severity,
-        title: `Invalid timestamp format in ${field}`,
+        title: `Invalid or ambiguous timestamp in ${field} (${p.reason})`,
         evidence: `${field}="${value}"`,
-        explanation: "An unparseable date disables automated deadline or window verification and cannot safely return CLEAR.",
-        suggestedFix: "Replace with a valid ISO-8601 timestamp including timezone (e.g., 2027-01-16T16:59:00+09:00).",
+        explanation:
+          p.reason === "missing_timezone"
+            ? "Timestamp lacks an explicit timezone (Z or ±HH:MM), which causes 9-hour drift between KST browsers and UTC servers."
+            : "An invalid or impossible calendar date (e.g., 2026-02-30) disables deadline verification and cannot safely return CLEAR.",
+        suggestedFix: "Use a valid ISO-8601 timestamp including timezone (e.g., 2027-01-16T16:59:00+09:00).",
         autoFixable: false,
         fieldPath: field,
       });
     }
+    return p;
   };
-  checkInvalidTs("deadlineIso", input.deadlineIso, "block");
-  checkInvalidTs("nowIso", input.nowIso, "warn");
-  checkInvalidTs("buildWindowStartIso", input.buildWindowStartIso, "warn");
-  checkInvalidTs("freeCreditExpiryIso", input.freeCreditExpiryIso, "warn");
-  checkInvalidTs("judgingEndIso", input.judgingEndIso, "warn");
 
-  if (input.deadlineIso.trim()) {
-    const dlMs = Date.parse(input.deadlineIso);
-    if (Number.isNaN(dlMs) || Number.isNaN(nowMs)) {
-      uninspectedNotice.push("Deadline or evaluation timestamp could not be parsed; deadline timing check skipped.");
-    } else {
-      const hoursLeft = (dlMs - nowMs) / 3600000;
-      if (hoursLeft < 0) {
-        findings.push({
-          id: "sub-dl-past",
-          workflow: "submission",
-          ruleId: "SUBMISSION_DEADLINE_PASSED",
-          severity: "block",
-          title: "Submission deadline has already passed",
-          evidence: `now=${checkedAt} > deadline=${input.deadlineIso}`,
-          explanation: "Late submissions are rejected or disqualified by competition rules.",
-          suggestedFix: "Verify the official timezone conversion (UTC/PT/ET → KST) or target the next eligible event.",
-          autoFixable: false,
-          fieldPath: "deadlineIso",
-        });
-      } else if (hoursLeft <= 6) {
-        findings.push({
-          id: "sub-dl-6h",
-          workflow: "submission",
-          ruleId: "SUBMISSION_DEADLINE_IMMINENT",
-          severity: "warn",
-          title: `Less than 6 hours until deadline (${hoursLeft.toFixed(1)}h left)`,
-          evidence: `now=${checkedAt} | deadline=${input.deadlineIso}`,
-          explanation: "Final submittable build should already be locked and uploaded.",
-          suggestedFix: "Freeze code immediately, submit the verified package, and keep confirmation evidence.",
-          autoFixable: false,
-          fieldPath: "deadlineIso",
-        });
-      } else if (hoursLeft <= 24) {
-        findings.push({
-          id: "sub-dl-24h",
-          workflow: "submission",
-          ruleId: "SUBMISSION_DEADLINE_IMMINENT",
-          severity: "warn",
-          title: `Less than 24 hours until deadline (${hoursLeft.toFixed(1)}h left)`,
-          evidence: `now=${checkedAt} | deadline=${input.deadlineIso}`,
-          explanation: "Adding new features inside the last 24 hours increases regression and broken-demo risk.",
-          suggestedFix: "Freeze new features and focus exclusively on critical defect fixes and submission assets.",
-          autoFixable: false,
-          fieldPath: "deadlineIso",
-        });
-      }
+  const dlParsed = checkStrictTs("deadlineIso", input.deadlineIso, "block");
+  if (!nowOverrideIso && input.nowIso.trim()) checkStrictTs("nowIso", input.nowIso, "warn");
+  const startParsed = checkStrictTs("buildWindowStartIso", input.buildWindowStartIso, "warn");
+  const expParsed = checkStrictTs("freeCreditExpiryIso", input.freeCreditExpiryIso, "warn");
+  const endParsed = checkStrictTs("judgingEndIso", input.judgingEndIso, "warn");
+
+  if (startParsed.ok && dlParsed.ok && startParsed.ms >= dlParsed.ms) {
+    findings.push({
+      id: "sub-inverted-window",
+      workflow: "submission",
+      ruleId: "SUBMISSION_INVALID_TIMESTAMP",
+      severity: "warn",
+      title: "Build window start is at or after deadline",
+      evidence: `buildStart=${input.buildWindowStartIso} >= deadline=${input.deadlineIso}`,
+      explanation: "Check that build start and submission deadline dates/timezones were not swapped.",
+      suggestedFix: "Verify official kickoff and deadline timestamps.",
+      autoFixable: false,
+      fieldPath: "buildWindowStartIso",
+    });
+  }
+
+  if (dlParsed.ok && nowParsed.ok) {
+    const hoursLeft = (dlParsed.ms - nowParsed.ms) / 3600000;
+    if (hoursLeft < 0) {
+      findings.push({
+        id: "sub-dl-past",
+        workflow: "submission",
+        ruleId: "SUBMISSION_DEADLINE_PASSED",
+        severity: "block",
+        title: "Submission deadline has already passed",
+        evidence: `now=${checkedAt} > deadline=${input.deadlineIso}`,
+        explanation: "Late submissions are rejected or disqualified by competition rules.",
+        suggestedFix: "Verify the official timezone conversion (UTC/PT/ET → KST) or target the next eligible event.",
+        autoFixable: false,
+        fieldPath: "deadlineIso",
+      });
+    } else if (hoursLeft <= 6) {
+      findings.push({
+        id: "sub-dl-6h",
+        workflow: "submission",
+        ruleId: "SUBMISSION_DEADLINE_IMMINENT",
+        severity: "warn",
+        title: `Less than 6 hours until deadline (${hoursLeft.toFixed(1)}h left)`,
+        evidence: `now=${checkedAt} | deadline=${input.deadlineIso}`,
+        explanation: "Final submittable build should already be locked and uploaded.",
+        suggestedFix: "Freeze code immediately, submit the verified package, and keep confirmation evidence.",
+        autoFixable: false,
+        fieldPath: "deadlineIso",
+      });
+    } else if (hoursLeft <= 24) {
+      findings.push({
+        id: "sub-dl-24h",
+        workflow: "submission",
+        ruleId: "SUBMISSION_DEADLINE_IMMINENT",
+        severity: "warn",
+        title: `Less than 24 hours until deadline (${hoursLeft.toFixed(1)}h left)`,
+        evidence: `now=${checkedAt} | deadline=${input.deadlineIso}`,
+        explanation: "Adding new features inside the last 24 hours increases regression and broken-demo risk.",
+        suggestedFix: "Freeze new features and focus exclusively on critical defect fixes and submission assets.",
+        autoFixable: false,
+        fieldPath: "deadlineIso",
+      });
     }
   }
 
-  // 3. Pre-kickoff code prohibition (applies ALWAYS when rule is forbidden OR unknown and pre-kickoff commits > 0)
-  if (input.preKickoffCodeRule !== "allowed" && input.candidateCommitCountBeforeKickoff > 0) {
+  // 4. Pre-kickoff code prohibition (applies ALWAYS when rule is forbidden OR unknown and commits > 0)
+  if (!Number.isFinite(input.candidateCommitCountBeforeKickoff) || input.candidateCommitCountBeforeKickoff < 0) {
+    findings.push({
+      id: "sub-bad-commits",
+      workflow: "submission",
+      ruleId: "SUBMISSION_INVALID_PARAM",
+      severity: "warn",
+      title: "Invalid candidateCommitCountBeforeKickoff value",
+      evidence: `commits=${String(input.candidateCommitCountBeforeKickoff)}`,
+      explanation: "Pre-kickoff commit count must be a non-negative finite number.",
+      suggestedFix: "Enter 0 or the exact count of commits prior to kickoff.",
+      autoFixable: false,
+      fieldPath: "candidateCommitCountBeforeKickoff",
+    });
+  } else if (input.preKickoffCodeRule !== "allowed" && input.candidateCommitCountBeforeKickoff > 0) {
     findings.push({
       id: "sub-pre-kickoff",
       workflow: "submission",
@@ -230,11 +475,11 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
     });
   }
 
-  // 4. YouTube angle brackets (< or >) check
+  // 5. YouTube angle brackets (< or >) check (evidence redacted via sanitizeFinding)
   const titleBad = /[<>]/.test(input.youtubeTitle);
   const descBad = /[<>]/.test(input.youtubeDescription);
   if (titleBad || descBad) {
-    const sample = (titleBad ? input.youtubeTitle : input.youtubeDescription).match(/.{0,15}[<>].{0,15}/)?.[0] ?? "< or >";
+    const sample = (titleBad ? fixedTitle : fixedDesc).match(/.{0,15}[<>].{0,15}/)?.[0] ?? "< or >";
     findings.push({
       id: "sub-yt-angle",
       workflow: "submission",
@@ -247,27 +492,29 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
       autoFixable: true,
       fieldPath: titleBad ? "youtubeTitle" : "youtubeDescription",
     });
-    const sanitize = (s: string) => s.replace(/->/g, "→").replace(/[<>]/g, "");
-    fixedTitle = sanitize(fixedTitle);
-    fixedDesc = sanitize(fixedDesc);
+    const sanitizeAngles = (s: string) => s.replace(/->/g, "→").replace(/[<>]/g, "");
+    fixedTitle = sanitizeAngles(fixedTitle);
+    fixedDesc = sanitizeAngles(fixedDesc);
   }
 
-  // 5. Required hashtag check (exact token boundary so #HackmasFake never satisfies #Hackmas)
-  const tag = input.requiredHashtag.trim();
-  if (tag) {
-    const trimmedDesc = input.youtubeDescription.trim();
+  // 6. Required hashtag check (Unicode-aware boundary + ignores URL anchor fragments like https://example.com/#Tag)
+  const rawTag = input.requiredHashtag.trim();
+  if (rawTag) {
+    const tag = rawTag.startsWith("#") ? rawTag : `#${rawTag}`;
+    const trimmedDesc = fixedDesc.trim();
+    const descNoUrls = trimmedDesc.replace(/https?:\/\/\S+/gi, " ");
     const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const exactTagRe = new RegExp(`(?<![A-Za-z0-9_])${escapedTag}(?![A-Za-z0-9_])`, "i");
-    const startTagRe = new RegExp(`^${escapedTag}(?![A-Za-z0-9_])`, "i");
-    if (!exactTagRe.test(trimmedDesc)) {
+    const exactTagRe = new RegExp(`(?<![\\p{L}\\p{N}_#-])${escapedTag}(?![\\p{L}\\p{N}_-])`, "iu");
+    const startTagRe = new RegExp(`^${escapedTag}(?![\\p{L}\\p{N}_-])`, "iu");
+    if (!exactTagRe.test(descNoUrls)) {
       findings.push({
         id: "sub-tag-missing",
         workflow: "submission",
         ruleId: "SUBMISSION_MISSING_HASHTAG",
         severity: "block",
         title: `Required hashtag missing: ${tag}`,
-        evidence: `description missing exact token "${tag}"`,
-        explanation: "Automated competition intake scanners check for the exact required hashtag in the video description.",
+        evidence: `description missing exact standalone hashtag "${tag}" (URL fragments ignored)`,
+        explanation: "Automated competition intake scanners check for the exact standalone hashtag in the video description.",
         suggestedFix: input.hashtagAtStart ? `Place ${tag} at the very start of the description.` : `Add ${tag} to the description.`,
         autoFixable: true,
         fieldPath: "youtubeDescription",
@@ -280,19 +527,45 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
         ruleId: "SUBMISSION_MISSING_HASHTAG",
         severity: "block",
         title: `Required hashtag must be at the start: ${tag}`,
-        evidence: `description starts with "${trimmedDesc.slice(0, 32)}"`,
+        evidence: `description must begin with ${tag}`,
         explanation: "Rules specify the required hashtag must appear at the beginning of the description.",
         suggestedFix: `Move ${tag} to the very first characters of the description.`,
         autoFixable: true,
         fieldPath: "youtubeDescription",
       });
-      const stripped = fixedDesc.replace(new RegExp(`(?<![A-Za-z0-9_])${escapedTag}(?![A-Za-z0-9_])`, "ig"), "").trim();
+      const stripped = fixedDesc.replace(new RegExp(`(?<![\\p{L}\\p{N}_#-])${escapedTag}(?![\\p{L}\\p{N}_-])`, "giu"), "").trim();
       fixedDesc = `${tag}\n${stripped}`;
     }
   }
 
-  // 6. Video duration check
-  if (input.maxVideoSec > 0 && input.videoDurationSec > input.maxVideoSec) {
+  // 7. Video duration & numeric checks
+  if (!Number.isFinite(input.videoDurationSec) || input.videoDurationSec < 0 || !Number.isFinite(input.maxVideoSec) || input.maxVideoSec < 0) {
+    findings.push({
+      id: "sub-vid-invalid",
+      workflow: "submission",
+      ruleId: "SUBMISSION_INVALID_PARAM",
+      severity: "warn",
+      title: "Invalid video duration parameter",
+      evidence: `videoDurationSec=${String(input.videoDurationSec)}, maxVideoSec=${String(input.maxVideoSec)}`,
+      explanation: "Video duration and maximum duration must be non-negative finite numbers.",
+      suggestedFix: "Enter valid duration values in seconds.",
+      autoFixable: false,
+      fieldPath: "videoDurationSec",
+    });
+  } else if (input.maxVideoSec === 0 && input.videoDurationSec > 0) {
+    findings.push({
+      id: "sub-vid-uncapped",
+      workflow: "submission",
+      ruleId: "SUBMISSION_VIDEO_CAP_UNSET",
+      severity: "warn",
+      title: "Max video length is 0 — duration limit check skipped",
+      evidence: `videoDurationSec=${input.videoDurationSec}, maxVideoSec=0`,
+      explanation: "Setting maxVideoSec to 0 disables automated duration checking.",
+      suggestedFix: "Enter the official max video duration in seconds (e.g., 180).",
+      autoFixable: false,
+      fieldPath: "maxVideoSec",
+    });
+  } else if (input.maxVideoSec > 0 && input.videoDurationSec > input.maxVideoSec) {
     findings.push({
       id: "sub-vid-len",
       workflow: "submission",
@@ -307,27 +580,23 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
     });
   }
 
-  // 7. Credit expiry vs judging end check
-  if (input.freeCreditExpiryIso.trim() && input.judgingEndIso.trim()) {
-    const expMs = Date.parse(input.freeCreditExpiryIso);
-    const endMs = Date.parse(input.judgingEndIso);
-    if (!Number.isNaN(expMs) && !Number.isNaN(endMs) && expMs < endMs) {
-      findings.push({
-        id: "sub-credit-exp",
-        workflow: "submission",
-        ruleId: "SUBMISSION_CREDIT_EXPIRY_CONFLICT",
-        severity: "block",
-        title: "Free credit expires before judging finishes",
-        evidence: `freeCreditExpiry=${input.freeCreditExpiryIso} < judgingEnd=${input.judgingEndIso}`,
-        explanation: "Reviewers testing the live link after expiry may encounter a suspended app or trigger unexpected charges.",
-        suggestedFix: "Complete a self-contained demo video before expiry and confirm hosting continuity or budget approval.",
-        autoFixable: false,
-        fieldPath: "freeCreditExpiryIso",
-      });
-    }
+  // 8. Credit expiry vs judging end check (strict timestamps)
+  if (expParsed.ok && endParsed.ok && expParsed.ms < endParsed.ms) {
+    findings.push({
+      id: "sub-credit-exp",
+      workflow: "submission",
+      ruleId: "SUBMISSION_CREDIT_EXPIRY_CONFLICT",
+      severity: "block",
+      title: "Free credit expires before judging finishes",
+      evidence: `freeCreditExpiry=${input.freeCreditExpiryIso} < judgingEnd=${input.judgingEndIso}`,
+      explanation: "Reviewers testing the live link after expiry may encounter a suspended app or trigger unexpected charges.",
+      suggestedFix: "Complete a self-contained demo video before expiry and verify hosting continuity or spend approval.",
+      autoFixable: false,
+      fieldPath: "freeCreditExpiryIso",
+    });
   }
 
-  // 8. OSI license check
+  // 9. OSI license check
   if (!input.hasLicense) {
     findings.push({
       id: "sub-lic",
@@ -348,7 +617,7 @@ export function evaluateSubmissionGate(input: SubmissionGateInput, nowOverrideIs
   return {
     workflow: "submission",
     gateDecision: decisionOf(findings),
-    findings,
+    findings: findings.map(sanitizeFinding),
     redactedOrFixedPayload: fixedPayload,
     uninspectedNotice,
     checkedAt,

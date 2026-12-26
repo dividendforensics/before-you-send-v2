@@ -1,8 +1,8 @@
 """Build a clean 1920x1080 30fps h264+aac narrated demo MP4 for Before You Send 2.0.
 
 Uses ONLY isolated Playwright Chromium (zero desktop/bookmarks/personal data),
-edge-tts Neural narration (en-US-AndrewNeural), and D:\\Tools\\ffmpeg.
-Outputs to D:\\Hackathons\\19_AWS_Amplify_Your_Ideas_2027-01\\bys_v2_submission_pack\\
+edge-tts Neural narration (en-US-AndrewNeural), and ffmpeg/ffprobe on PATH (or FFMPEG/FFPROBE env vars).
+Outputs to OUT_DIR env var (defaults to <repo>/out_demo).
 """
 
 from __future__ import annotations
@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -20,13 +22,11 @@ from pathlib import Path
 import edge_tts
 from playwright.sync_api import sync_playwright
 
-os.environ["PLAYWRIGHT_BROWSERS_PATH"] = r"D:\Tools\playwright-browsers"
-
-FFMPEG = r"D:\Tools\ffmpeg\ffmpeg.exe"
-FFPROBE = r"D:\Tools\ffmpeg\ffprobe.exe"
-REPO_ROOT = Path(r"D:\Projects\before-you-send-v2")
-OUT_DIR = Path(r"D:\Hackathons\19_AWS_Amplify_Your_Ideas_2027-01\bys_v2_submission_pack")
-TMP_DIR = Path(r"D:\tmp\bys_v2_demo")
+FFMPEG = os.environ.get("FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
+FFPROBE = os.environ.get("FFPROBE") or shutil.which("ffprobe") or "ffprobe"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+OUT_DIR = Path(os.environ.get("OUT_DIR", str(REPO_ROOT / "out_demo")))
+TMP_DIR = Path(tempfile.gettempdir()) / "bys_v2_demo"
 OUT_MP4 = OUT_DIR / "before-you-send-v2-demo-1080p.mp4"
 PORT = 3193
 URL = f"http://127.0.0.1:{PORT}"
@@ -35,8 +35,8 @@ VOICE = "en-US-AndrewNeural"
 SEGMENTS = [
     (
         "01_hook",
-        "Welcome to Before You Send version 2, a zero-login, deterministic safety brake built for AWS Amplify.",
-        "Hook · Before You Send 2.0 on AWS Amplify",
+        "Welcome to Before You Send version 2, a zero-login, deterministic safety brake built for the AWS Amplify Your Ideas Competition.",
+        "Hook · Before You Send 2.0 · AWS Amplify Your Ideas Competition",
     ),
     (
         "02_email_hold",
@@ -268,7 +268,11 @@ def main() -> int:
         cwd=str(REPO_ROOT),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        env={**os.environ, "NODE_ENV": "production"},
+        env={
+            **os.environ,
+            "NODE_ENV": "production",
+            "GUARDIAN_SERVER_SECRET": os.environ.get("GUARDIAN_SERVER_SECRET") or secrets.token_hex(32),
+        },
     )
     try:
         wait_for_server(URL)
@@ -276,7 +280,10 @@ def main() -> int:
         raw_webm = record_video(durations)
         print(f"RAW_WEBM={raw_webm} bytes={raw_webm.stat().st_size}")
     finally:
-        subprocess.run(["taskkill", "/PID", str(server.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(server.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            server.terminate()
 
     print("5) Encoding 1920x1080 30fps h264+aac + loudnorm + faststart...")
     subprocess.run(
@@ -329,7 +336,7 @@ def main() -> int:
     print("FFPROBE=" + json.dumps(meta))
 
     vol = subprocess.run(
-        [FFMPEG, "-i", str(OUT_MP4), "-af", "volumedetect", "-f", "null", "NUL"],
+        [FFMPEG, "-i", str(OUT_MP4), "-af", "volumedetect", "-f", "null", os.devnull],
         capture_output=True,
         text=True,
     )
@@ -339,7 +346,7 @@ def main() -> int:
 
     # Last 3s audio check
     last3 = subprocess.run(
-        [FFMPEG, "-ss", str(max(0, dur - 3.0)), "-i", str(OUT_MP4), "-af", "volumedetect", "-f", "null", "NUL"],
+        [FFMPEG, "-ss", str(max(0, dur - 3.0)), "-i", str(OUT_MP4), "-af", "volumedetect", "-f", "null", os.devnull],
         capture_output=True,
         text=True,
     )
@@ -349,7 +356,7 @@ def main() -> int:
 
     # Black & freeze frame scan
     bf = subprocess.run(
-        [FFMPEG, "-i", str(OUT_MP4), "-vf", "blackdetect=d=0.5:pix_th=0.1,freezedetect=n=0.003:d=15", "-f", "null", "NUL"],
+        [FFMPEG, "-i", str(OUT_MP4), "-vf", "blackdetect=d=0.5:pix_th=0.1,freezedetect=n=0.003:d=15", "-f", "null", os.devnull],
         capture_output=True,
         text=True,
     )

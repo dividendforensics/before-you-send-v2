@@ -99,7 +99,8 @@ test("share preset triggers HOLD for public folder, sensitive file, public write
   assert.ok(ruleIds.has("SHARE_OUID_PARAM"));
   assert.ok(ruleIds.has("SHARE_BILLING_CLIFF_RISK"));
   assert.equal(rep.redactedOrFixedPayload.includes("ouid="), false);
-  assert.ok(rep.redactedOrFixedPayload.includes("gdrive mutate remove-permission"));
+  assert.doesNotThrow(() => JSON.parse(rep.redactedOrFixedPayload), "Share redactedOrFixedPayload must remain valid JSON");
+  assert.ok(rep.findings.some((f) => f.suggestedFix.includes("gdrive mutate remove-permission")));
   assert.ok(rep.findings.every((f) => f.evidence.trim().length > 0));
 });
 
@@ -1000,4 +1001,509 @@ test("audit P1-3 & P1-5: shareGate supports Drive files[] and returns REVIEW on 
   const expired = verifyServerCheckToken(tok, "email", "a".repeat(64), now + 16 * 60 * 1000);
   assert.equal(expired.ok, false);
   if (!expired.ok) assert.equal(expired.code, "ERR_APPROVAL_EXPIRED");
+});
+
+// --- Round-3 Multi-Agent Red-Team PoC Regression Tests (added BEFORE patching) ---
+
+test("red-team PoC R3-1: Korean secrets, RRN, dot phone, 15-digit Amex, Bearer/Basic, DB URL, >256 AWS_SESSION_TOKEN, camelCase, escaped PEM, [REDACTED_X], fake data URI, Unicode/fullwidth, and idempotency + benign counterexamples", () => {
+  const mkEmail = (body: string) =>
+    evaluateEmailGate(
+      {
+        senderEmail: "dev@northwind.example",
+        expectedOrgDomain: "northwind.example",
+        recipients: "team@northwind.example",
+        subject: "Notes",
+        body,
+        attachments: "",
+        sourceFacts: "",
+        spendApproved: false,
+      },
+      "2026-12-26T12:00:00Z",
+    );
+
+  const synthSk = ["sk", "demo", "0123456789abcdef99"].join("-");
+  const longSess = "IQoJb3JpZ2luX2VjE" + "x".repeat(260) + "TAILSECRET9999";
+  const escapedTruncPem =
+    '{"private_key":"' +
+    ["-----", "BEGIN ", "PRIVATE KEY", "-----"].join("") +
+    "\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC0fakeBodyLine1" +
+    '"}';
+  const multiModPem = [
+    ["-----", "BEGIN ", "ENCRYPTED RSA PRIVATE KEY", "-----"].join(""),
+    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC0fakeBodyLine1",
+    ["-----", "END ", "ENCRYPTED RSA PRIVATE KEY", "-----"].join(""),
+  ].join("\n");
+  const fullwidthSk = "ｓｋ－ｄｅｍｏ－０１２３４５６７８９ａｂｃｄｅｆ";
+  const fakeImgUri = `data:image/png;base64,${Buffer.from(synthSk, "utf8").toString("base64")}`;
+  const b64Long = Buffer.from(`${"A".repeat(180)} ${synthSk}`, "utf8").toString("base64");
+  const b64Url = Buffer.from("api_key=abc~def?1234567890", "utf8").toString("base64url");
+  const authBearer = ["Authorization:", "Bearer", "eyOpaqueToken9988776655443322"].join(" ");
+  const authBasic = ["Authorization:", "Basic", Buffer.from("admin:SuperPass99", "utf8").toString("base64")].join(" ");
+  const dbUrl = ["postgres", "://admin:SuperSecret99@db.prod.example.com:5432/app"].join("");
+  const hfTok = ["hf", "AbCdEf0123456789ZyXwVu"].join("_");
+  const npmTok = ["npm", "AbCdEf0123456789ZyXwVu"].join("_");
+  const pypiTok = ["pypi", "AgEIcHlwaS5vcmcCJGRlbW8wMTIzNDU2Nzg5"].join("-");
+  const sgTok = ["SG", "AbCdEf0123456789", "XyZwVu9876543210abcd"].join(".");
+  const glTok = ["glpat", "AbCdEf0123456789ZyXw"].join("-");
+
+  const risky: Array<[string, string]> = [
+    ["Korean password", "비밀번호: qwer1234!"],
+    ["Korean RRN", "주민번호: 900101-1234567"],
+    ["Korean dot phone", "연락처: 010.1234.5678"],
+    ["15-digit Amex Luhn", "Card: 3782 822463 10005"],
+    ["Authorization Bearer", authBearer],
+    ["Authorization Basic", authBasic],
+    ["DB URL with password", `DATABASE_URL=${dbUrl}`],
+    ["quoted AWS_SESSION_TOKEN >256", `AWS_SESSION_TOKEN="${longSess}"`],
+    ["unquoted AWS_SESSION_TOKEN >256", `AWS_SESSION_TOKEN=${longSess}`],
+    ["camelCase openaiApiKey", '{"openaiApiKey":"proj_live_9988776655"}'],
+    ["parens DB_PASSWORD", "DB_PASSWORD=p@ss(word)123"],
+    ["truncated escaped PEM", escapedTruncPem],
+    ["multi-modifier PEM", multiModPem],
+    ["[REDACTED_X] bypass", 'API_KEY="[REDACTED_X]realSecretValue99999"'],
+    ["fake data:image URI", fakeImgUri],
+    ["base64 >256 chars", `blob=${b64Long}`],
+    ["base64url internal -/_", `b64u=${b64Url}`],
+    ["bidi U+200E evasion", `sk-\u200Edemo-0123456789abcdef99`],
+    ["fullwidth ASCII evasion", fullwidthSk],
+    ["HF token", hfTok],
+    ["npm token", npmTok],
+    ["PyPI token", pypiTok],
+    ["SendGrid token", sgTok],
+    ["GitLab token", glTok],
+    ["quoted passphrase", 'password="correct horse battery staple"'],
+  ];
+
+  for (const [label, body] of risky) {
+    const rep = mkEmail(body);
+    assert.equal(rep.gateDecision, "HOLD", `R3-1 missed risky format: ${label}`);
+    // Ensure redaction removes secret and re-check does not leave leaked tails or non-idempotency
+    const red1 = redactSensitiveText(body).redacted;
+    const red2 = redactSensitiveText(red1).redacted;
+    assert.equal(red2, red1, `R3-1 redaction not idempotent for: ${label}`);
+    if (label === "unquoted AWS_SESSION_TOKEN >256") {
+      assert.equal(red1.includes("TAILSECRET9999"), false, "R3-1 leaked >256 tail");
+    }
+    if (label === "truncated escaped PEM") {
+      assert.equal(red1.includes("MIIEvQIBADAN"), false, "R3-1 leaked escaped PEM body");
+    }
+  }
+
+  // Benign counterexamples (must stay CLEAR)
+  const benign: Array<[string, string]> = [
+    ["Korean reset instruction", "비밀번호를 재설정하세요."],
+    ["Korean wiki note", "비밀번호: 사내 위키 참고"],
+    ["13-digit order number", "주문번호: 1234567890123 확인 부탁드립니다."],
+    ["Impossible RRN date", "코드: 900230-1234567"],
+    ["Version 0.10.1234.5678", "릴리스 버전 0.10.1234.5678 배포 완료"],
+    ["IPv4 address", "허용 IP: 192.168.1.100"],
+    ["Luhn-invalid Amex", "Ref: 3782 822463 10006"],
+    ["Real 1x1 PNG data URI", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="],
+    ["Clean placeholder", "API_KEY=[REDACTED]"],
+    ["Normal Korean sentence", "이번 주 일정과 회의 자료를 공유드립니다."],
+  ];
+
+  for (const [label, body] of benign) {
+    const rep = mkEmail(body);
+    assert.equal(rep.gateDecision, "CLEAR", `R3-1 false positive on benign: ${label} (${rep.findings.map((f) => f.ruleId + ":" + f.title).join(", ")})`);
+  }
+});
+
+test("red-team PoC R3-2: unscanned surfaces (submission, attachments, sender, recipients, reviewerNote, S3 addon) mask/block secrets and reject blind ack", () => {
+  const synthSk = ["sk", "demo", "99887766554433221100"].join("-");
+
+  // 1) SubmissionGate title/description secrets
+  const subRep = evaluateSubmissionGate({
+    ...SUBMISSION_PRESET,
+    competitionId: "clean-new-comp-2027",
+    existingSubmissions: "",
+    existingSubmissionIds: "",
+    youtubeTitle: `Demo ${synthSk}`,
+    youtubeDescription: `#AWSAmplifyCompetition key=${synthSk}`,
+    requiredHashtag: "#AWSAmplifyCompetition",
+    hashtagAtStart: true,
+    videoDurationSec: 120,
+    maxVideoSec: 180,
+    freeCreditExpiryIso: "2027-03-01T00:00:00Z",
+    judgingEndIso: "2027-02-01T00:00:00Z",
+    nowIso: "2027-01-05T00:00:00Z",
+    buildWindowStartIso: "2027-01-01T00:00:00Z",
+    deadlineIso: "2027-01-16T16:59:00+09:00",
+    hasLicense: true,
+  });
+  assert.equal(subRep.gateDecision, "HOLD");
+  assert.ok(subRep.findings.some((f) => f.ruleId === "SUBMISSION_SECRET_OR_PII"));
+  assert.equal(subRep.redactedOrFixedPayload.includes(synthSk), false);
+  assert.equal(JSON.stringify(subRep.findings).includes(synthSk), false);
+
+  // 2) EmailGate attachment filename secret (must NOT leak in title, evidence, or fixedPayload)
+  const emAttRep = evaluateEmailGate({
+    senderEmail: "dev@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    subject: "Files",
+    body: "See attached.",
+    attachments: `${synthSk}.env`,
+    sourceFacts: "",
+    spendApproved: false,
+  });
+  assert.equal(emAttRep.gateDecision, "HOLD");
+  assert.equal(JSON.stringify(emAttRep.findings).includes(synthSk), false);
+  assert.equal(emAttRep.redactedOrFixedPayload.includes(synthSk), false);
+
+  // 3) ShareGate S3 addon regex must NOT leak raw secret in evidence
+  const shS3Leak = evaluateShareGate({
+    rawPayload: `S3 config ${synthSk} for prod-bucket`,
+    creditExpiryIso: "",
+    judgingEndIso: "",
+  });
+  assert.equal(shS3Leak.gateDecision, "HOLD");
+  assert.equal(JSON.stringify(shS3Leak.findings).includes(synthSk), false);
+
+  // 4) Approval reviewerNote raw secret redacted in createApproval, raw secret rejected in verifyApproval, blind extra ack rejected
+  const cleanEm = evaluateEmailGate(
+    {
+      senderEmail: "dev@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "team@northwind.example",
+      subject: "Hi",
+      body: "Clean email.",
+      attachments: "",
+      sourceFacts: "",
+      spendApproved: false,
+    },
+    "2026-12-26T12:00:00Z",
+  );
+  const appWithSecretNote = createApproval(cleanEm, {
+    acknowledgedFindingIds: [],
+    appliedAutoFix: false,
+    reviewerNote: `Rotated to ${synthSk}`,
+    scopeBoundaryAck: true,
+    approvedAt: "2026-12-26T12:00:00Z",
+  });
+  assert.equal(appWithSecretNote.reviewerNote.includes(synthSk), false, "createApproval must redact reviewerNote");
+
+  // Extra bogus ack ID (blind ack) must be rejected
+  const blindAckApp = createApproval(cleanEm, {
+    acknowledgedFindingIds: ["em-sec-1", "em-sender-mismatch"],
+    appliedAutoFix: false,
+    reviewerNote: "",
+    scopeBoundaryAck: true,
+    approvedAt: "2026-12-26T12:00:00Z",
+  });
+  const blindRes = verifyApproval(cleanEm, blindAckApp);
+  assert.equal(blindRes.ok, false, "extra bogus ack IDs must be rejected");
+});
+
+test("red-team PoC R3-3: strict calendar dates (2026-02-30 rejected, 2028-02-29 accepted) and timezone-less timestamps flagged", () => {
+  const base = {
+    ...SUBMISSION_PRESET,
+    competitionId: "date-check",
+    existingSubmissions: "",
+    existingSubmissionIds: "",
+    nowIso: "2026-02-28T12:00:00Z",
+    buildWindowStartIso: "2026-01-01T00:00:00Z",
+    preKickoffCodeRule: "allowed" as const,
+    candidateCommitCountBeforeKickoff: 0,
+    youtubeTitle: "Date Check",
+    youtubeDescription: "Clean",
+    requiredHashtag: "",
+    videoDurationSec: 60,
+    maxVideoSec: 180,
+    freeCreditExpiryIso: "",
+    judgingEndIso: "",
+    hasLicense: true,
+  };
+  assert.equal(evaluateSubmissionGate({ ...base, deadlineIso: "2026-02-30T23:59:00Z" }).gateDecision, "HOLD");
+  assert.equal(evaluateSubmissionGate({ ...base, deadlineIso: "2026-04-31T00:00:00Z" }).gateDecision, "HOLD");
+  assert.equal(evaluateSubmissionGate({ ...base, deadlineIso: "2025-02-29T00:00:00Z" }).gateDecision, "HOLD");
+  assert.equal(evaluateSubmissionGate({ ...base, deadlineIso: "2027-01-16T16:59:00" }).gateDecision, "HOLD");
+  assert.equal(evaluateSubmissionGate({ ...base, deadlineIso: "2028-02-29T23:59:00Z" }).gateDecision, "CLEAR");
+
+  // ShareGate credit expiry rollover bypass
+  const shRollover = evaluateShareGate({
+    rawPayload: "https://drive.google.com/file/d/abc/view",
+    creditExpiryIso: "2026-02-30T23:59:00Z",
+    judgingEndIso: "2026-03-01T23:59:00Z",
+  });
+  assert.notEqual(shRollover.gateDecision, "CLEAR");
+  assert.ok(shRollover.findings.some((f) => f.ruleId === "SHARE_INVALID_TIMESTAMP"));
+});
+
+test("red-team PoC R3-4: email spoofing (multi <>, Cyrillic homograph, CRLF header injection), risky attachments, empty forms, and claims.ts fixes", async () => {
+  // Multi angle bracket sender spoof
+  const spoof = evaluateEmailGate({
+    senderEmail: "CEO <ceo@northwind.example> <attacker@evil.com>",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    subject: "Hi",
+    body: "Hello",
+    attachments: "",
+    sourceFacts: "",
+    spendApproved: false,
+  });
+  assert.equal(spoof.gateDecision, "HOLD");
+
+  // CRLF header injection
+  const crlf = evaluateEmailGate({
+    senderEmail: "ceo@northwind.example\r\nBcc: spy@evil.com",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    subject: "Update\r\nBcc: spy2@evil.com",
+    body: "Hello",
+    attachments: "",
+    sourceFacts: "",
+    spendApproved: false,
+  });
+  assert.equal(crlf.gateDecision, "HOLD");
+  assert.ok(crlf.findings.some((f) => f.ruleId === "EMAIL_HEADER_INJECTION"));
+  assert.equal(crlf.redactedOrFixedPayload.includes("Bcc: spy"), false);
+
+  // Quoted display-name spoofing + Cyrillic homograph domain
+  const homo = evaluateEmailGate({
+    senderEmail: "ceo@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: '"ceo@northwind.example" <attacker@n\u043erthwind.example>',
+    subject: "Wire",
+    body: "Info",
+    attachments: "",
+    sourceFacts: "",
+    spendApproved: false,
+  });
+  assert.ok(homo.findings.some((f) => f.ruleId === "EMAIL_EXTERNAL_RECIPIENT"));
+
+  // Risky attachments incl. size chip & client_secret JSON & .npmrc
+  for (const att of ["prod.env (4KB)", "client_secret_123.apps.googleusercontent.com.json", ".npmrc", "kubeconfig", "terraform.tfstate", "id_ecdsa", "wallet.json"]) {
+    const r = evaluateEmailGate({
+      senderEmail: "dev@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "team@northwind.example",
+      subject: "Attach",
+      body: "Here",
+      attachments: att,
+      sourceFacts: "",
+      spendApproved: false,
+    });
+    assert.equal(r.gateDecision, "HOLD", `missed risky attachment: ${att}`);
+  }
+
+  // Empty forms must NOT return CLEAR
+  assert.equal(evaluateEmailGate({ senderEmail: "", expectedOrgDomain: "", recipients: "", subject: "", body: "", attachments: "", sourceFacts: "", spendApproved: false }).gateDecision, "REVIEW");
+  assert.equal(evaluateShareGate({ rawPayload: "", creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "REVIEW");
+  assert.equal(evaluateSubmissionGate({ ...SUBMISSION_PRESET, competitionName: "", competitionId: "", existingSubmissions: "", existingSubmissionIds: "", buildWindowStartIso: "", deadlineIso: "", youtubeTitle: "", youtubeDescription: "", requiredHashtag: "", freeCreditExpiryIso: "", judgingEndIso: "" }).gateDecision, "REVIEW");
+
+  // claims.ts fixes
+  const { figuresIn, suggestFix, verifyOffline, splitAnswerOffline } = await import("../lib/claims.ts");
+  assert.ok(figuresIn("Over 250 stores closed.").some((f) => f.value === "250"), "Over 250 must not be erased as product name");
+  const fixedDec = suggestFix("Margin was 12.5% and churn was 12%.", "Margin was 12.5% and churn was 6%.");
+  assert.ok(!fixedDec.includes("6.5%"), `suggestFix corrupted decimal: ${fixedDec}`);
+  assert.equal(verifyOffline("2025년 매출은 500억 원입니다.", "2025년 매출은 500만 원입니다.").verdict, "contradicted");
+  const t0 = Date.now();
+  splitAnswerOffline("A ".repeat(9000) + "end.");
+  assert.ok(Date.now() - t0 < 500, "ORG_RE took too long (>500ms)");
+});
+
+test("red-team PoC R3-5: shareGate DoS stack safety, AWS get-bucket-acl/policy/Terraform/RDS/SG, nested Drive, shell injection, bare URL, valid JSON; submission URL normalization & Korean hashtag", () => {
+  // Deeply nested JSON must NOT throw stack overflow
+  const deep = "[".repeat(12000) + "]".repeat(12000);
+  const deepRep = evaluateShareGate({ rawPayload: deep, creditExpiryIso: "", judgingEndIso: "" });
+  assert.notEqual(deepRep.gateDecision, "CLEAR");
+
+  // AWS get-bucket-acl with AllUsers URL
+  const aclRep = evaluateShareGate({
+    rawPayload: JSON.stringify({ Grants: [{ Grantee: { Type: "Group", URI: "http://acs.amazonaws.com/groups/global/AllUsers" }, Permission: "FULL_CONTROL" }] }),
+    creditExpiryIso: "",
+    judgingEndIso: "",
+  });
+  assert.equal(aclRep.gateDecision, "HOLD");
+
+  // Terraform snake_case + URL comment
+  const tfRep = evaluateShareGate({
+    rawPayload: '# https://registry.terraform.io\nblock_public_acls = false\nacl = "public-read-write"',
+    creditExpiryIso: "",
+    judgingEndIso: "",
+  });
+  assert.equal(tfRep.gateDecision, "HOLD");
+
+  // Double-encoded AWS get-bucket-policy JSON string
+  const nestedPolicy = evaluateShareGate({
+    rawPayload: JSON.stringify({ Policy: JSON.stringify({ Statement: [{ Effect: "Allow", Principal: "*", Action: "s3:GetObject", Resource: "*" }] }) }),
+    creditExpiryIso: "",
+    judgingEndIso: "",
+  });
+  assert.equal(nestedPolicy.gateDecision, "HOLD");
+
+  // Nested Drive JSON, case-insensitive type/role/visibility, allowlist must not permit canEdit
+  assert.equal(evaluateShareGate({ rawPayload: JSON.stringify({ audit: { files: [{ id: "1", name: ".env", mimeType: "text/plain", permissions: [{ type: "Anyone", role: "organizer" }] }] } }), creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "HOLD");
+  assert.equal(evaluateShareGate({ rawPayload: JSON.stringify({ fileName: "export.csv", visibility: "PUBLIC" }), creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "HOLD");
+  assert.equal(evaluateShareGate({ rawPayload: JSON.stringify({ fileName: "README.md", isPublic: true, canEdit: true }), creditExpiryIso: "", judgingEndIso: "", allowPublicFilenames: "README.md" }).gateDecision, "HOLD");
+  assert.equal(evaluateShareGate({ rawPayload: JSON.stringify({ publiclyAccessible: true, CidrIp: "0.0.0.0/0", FromPort: 22 }), creditExpiryIso: "", judgingEndIso: "" }).gateDecision, "HOLD");
+
+  // Bare Google Drive URL must be REVIEW, never CLEAR
+  const bareDrive = evaluateShareGate({ rawPayload: "https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz?usp=sharing", creditExpiryIso: "", judgingEndIso: "" });
+  assert.equal(bareDrive.gateDecision, "REVIEW");
+
+  // Shell injection sanitized & JSON stays valid (no # comments appended)
+  const validDrive = JSON.stringify({ items: [{ id: "abc;curl evil|sh", name: ".env", mimeType: "text/plain", permissions: [{ id: "$(id)", type: "anyone", role: "writer" }] }] });
+  const injRep = evaluateShareGate({ rawPayload: validDrive, creditExpiryIso: "", judgingEndIso: "" });
+  assert.equal(JSON.stringify(injRep.findings).includes(";curl evil"), false);
+  assert.doesNotThrow(() => JSON.parse(injRep.redactedOrFixedPayload), "ShareGate redactedOrFixedPayload must remain valid JSON");
+
+  // Submission URL normalization & Korean hashtag & URL fragment hashtag
+  const subBase = {
+    ...SUBMISSION_PRESET,
+    existingSubmissions: "",
+    existingSubmissionIds: "",
+    nowIso: "2027-01-05T00:00:00Z",
+    buildWindowStartIso: "2027-01-01T00:00:00Z",
+    deadlineIso: "2027-01-20T00:00:00Z",
+    preKickoffCodeRule: "allowed" as const,
+    candidateCommitCountBeforeKickoff: 0,
+    youtubeTitle: "Demo",
+    youtubeDescription: "Clean",
+    requiredHashtag: "",
+    videoDurationSec: 60,
+    maxVideoSec: 180,
+    freeCreditExpiryIso: "",
+    judgingEndIso: "",
+    hasLicense: true,
+  };
+  assert.equal(evaluateSubmissionGate({ ...subBase, competitionId: "HTTPS://m.devpost.com:443/hackathons/ai-2026/overview.", existingSubmissionIds: "https://devpost.com/hackathons/ai-2026/rules:App" }).gateDecision, "HOLD");
+  assert.equal(evaluateSubmissionGate({ ...subBase, competitionId: "ko-tag", requiredHashtag: "#해커톤", youtubeDescription: "#해커톤가짜 데모" }).gateDecision, "HOLD");
+  assert.equal(evaluateSubmissionGate({ ...subBase, competitionId: "frag-tag", requiredHashtag: "#Hackmas", youtubeDescription: "https://example.com/#Hackmas" }).gateDecision, "HOLD");
+});
+
+test("red-team PoC R3-6: production HMAC secret fail-closed, cross-process verify, single-use replay rejection", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const modUrl = new URL("../lib/guardian/serverToken.ts", import.meta.url).href;
+
+  // 1) NODE_ENV=production without GUARDIAN_SERVER_SECRET must throw ERR_SERVER_SECRET_UNCONFIGURED
+  const prodFail = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", "--input-type=module", "-e", `import { issueServerCheckToken } from ${JSON.stringify(modUrl)}; try { issueServerCheckToken("email", "a".repeat(64)); console.log("DID_NOT_THROW"); } catch (e) { console.log(e.code || e.message); }`],
+    { encoding: "utf8", env: { ...process.env, NODE_ENV: "production", GUARDIAN_SERVER_SECRET: "" } },
+  );
+  assert.equal(prodFail.stdout.trim(), "ERR_SERVER_SECRET_UNCONFIGURED");
+
+  // 2) Cross-process token issued in Process A verifies in Process B when sharing GUARDIAN_SERVER_SECRET
+  const sharedSecret = "s".repeat(40);
+  const issueProc = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", "--input-type=module", "-e", `import { issueServerCheckToken } from ${JSON.stringify(modUrl)}; console.log(issueServerCheckToken("email", "a".repeat(64)));`],
+    { encoding: "utf8", env: { ...process.env, NODE_ENV: "production", GUARDIAN_SERVER_SECRET: sharedSecret } },
+  );
+  const tok = issueProc.stdout.trim();
+  assert.ok(tok.includes("."), "Process A must issue token");
+
+  const verifySame = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", "--input-type=module", "-e", `import { verifyServerCheckToken } from ${JSON.stringify(modUrl)}; console.log(JSON.stringify(verifyServerCheckToken(${JSON.stringify(tok)}, "email", "a".repeat(64))));`],
+    { encoding: "utf8", env: { ...process.env, NODE_ENV: "production", GUARDIAN_SERVER_SECRET: sharedSecret } },
+  );
+  assert.equal(JSON.parse(verifySame.stdout.trim()).ok, true);
+
+  const verifyDiff = spawnSync(
+    process.execPath,
+    ["--experimental-strip-types", "--input-type=module", "-e", `import { verifyServerCheckToken } from ${JSON.stringify(modUrl)}; console.log(JSON.stringify(verifyServerCheckToken(${JSON.stringify(tok)}, "email", "a".repeat(64))));`],
+    { encoding: "utf8", env: { ...process.env, NODE_ENV: "production", GUARDIAN_SERVER_SECRET: "t".repeat(40) } },
+  );
+  assert.equal(JSON.parse(verifyDiff.stdout.trim()).code, "ERR_INVALID_SERVER_TOKEN");
+
+  // 3) Single-use jti replay rejection
+  const { issueServerCheckToken, consumeServerCheckToken } = await import("../lib/guardian/serverToken.ts");
+  const prevSecret = process.env.GUARDIAN_SERVER_SECRET;
+  process.env.GUARDIAN_SERVER_SECRET = sharedSecret;
+  try {
+    const oneShot = issueServerCheckToken("email", "a".repeat(64));
+    assert.equal(consumeServerCheckToken(oneShot, "email", "a".repeat(64)).ok, true);
+    const replay = consumeServerCheckToken(oneShot, "email", "a".repeat(64));
+    assert.equal(replay.ok, false);
+    if (!replay.ok) assert.equal(replay.code, "ERR_TOKEN_REPLAYED");
+  } finally {
+    if (prevSecret === undefined) delete process.env.GUARDIAN_SERVER_SECRET;
+    else process.env.GUARDIAN_SERVER_SECRET = prevSecret;
+  }
+});
+
+test("post-patch red-team regressions: escaped PEM, DEK-Info/PGP/YAML PEM, multi-line recipients, DB URL user preserved, JSON Auth, nested <>, fact-check secret digits", async () => {
+  const { autoFixEmailInput } = await import("../lib/guardian/index.ts");
+
+  // 1) JSON-escaped truncated PEM with non-secret key name "pem"
+  const escPem = JSON.stringify({
+    pem: `${["-----", "BEGIN ", "PRIVATE KEY", "-----"].join("")}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9999\nLINE2ABCDEF1234567890`,
+  });
+  const escRed = redactSensitiveText(escPem).redacted;
+  assert.equal(escRed.includes("MIIEvQIBADAN"), false, "JSON-escaped PEM body leaked");
+  assert.equal(escRed.includes("LINE2ABCDEF"), false, "JSON-escaped PEM line 2 leaked");
+
+  // 2) DEK-Info + blank line, PGP Version + blank line, indented YAML PEM
+  const encDek = [
+    ["-----", "BEGIN ", "ENCRYPTED RSA PRIVATE KEY", "-----"].join(""),
+    "Proc-Type: 4,ENCRYPTED",
+    "DEK-Info: AES-128-CBC,0123456789ABCDEF",
+    "",
+    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC",
+  ].join("\n");
+  assert.equal(redactSensitiveText(encDek).redacted.includes("MIIEvQIBADAN"), false, "DEK-Info blank-line PEM leaked");
+
+  const pgpTrunc = [
+    ["-----", "BEGIN ", "PGP PRIVATE KEY BLOCK", "-----"].join(""),
+    "Version: GnuPG v2",
+    "",
+    "lQOYBGBfakeBodyLine1234567890ABCDEF",
+  ].join("\n");
+  assert.equal(redactSensitiveText(pgpTrunc).redacted.includes("lQOYBGBfakeBody"), false, "PGP blank-line PEM leaked");
+
+  const yamlIndent = [
+    `  ${["-----", "BEGIN ", "PRIVATE KEY", "-----"].join("")}`,
+    "  MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC",
+  ].join("\n");
+  assert.equal(redactSensitiveText(yamlIndent).redacted.includes("MIIEvQIBADAN"), false, "Indented YAML PEM leaked");
+
+  // 3) Multi-line recipients preserved + line-1 Bcc stripped + Subject header injection caught
+  const multiRec = {
+    senderEmail: "alice@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "alice@northwind.example\nbob@external.test",
+    subject: "Note",
+    body: "Temp key " + ["sk", "1234567890abcdefghij"].join("-"),
+    attachments: "",
+    sourceFacts: "",
+    spendApproved: false,
+  };
+  const fixedMulti = autoFixEmailInput(multiRec);
+  assert.ok(fixedMulti.next.recipients.includes("bob@external.test"), "legit multi-line recipient must NOT be deleted");
+  assert.ok(evaluateEmailGate(fixedMulti.next).findings.some((f) => f.ruleId === "EMAIL_EXTERNAL_RECIPIENT"), "external recipient must stay flagged");
+
+  const line1Bcc = { ...multiRec, recipients: "Bcc: spy@evil.com\nalice@northwind.example", body: "Hello" };
+  assert.ok(evaluateEmailGate(line1Bcc).findings.some((f) => f.ruleId === "EMAIL_HEADER_INJECTION"));
+  assert.equal(autoFixEmailInput(line1Bcc).next.recipients.includes("spy@evil.com"), false, "line-1 Bcc must be stripped");
+  assert.ok(autoFixEmailInput(line1Bcc).next.recipients.includes("alice@northwind.example"), "legit recipient after Bcc must be kept");
+
+  const subjInj = { ...multiRec, recipients: "alice@northwind.example\r\nSubject: Phish", body: "Hello" };
+  assert.ok(evaluateEmailGate(subjInj).findings.some((f) => f.ruleId === "EMAIL_HEADER_INJECTION"));
+
+  // 4) DB URL preserves scheme & username and re-check returns CLEAR (no infinite HOLD)
+  const dbFixed = redactSensitiveText(["postgres", "://user:SuperPass99@host/db"].join("")).redacted;
+  assert.equal(dbFixed, ["postgres", "://user:[REDACTED_SECRET_DB_URL]@host/db"].join(""));
+  assert.equal(evaluateEmailGate({ senderEmail: "a@northwind.example", expectedOrgDomain: "northwind.example", recipients: "b@northwind.example", subject: "Docs", body: dbFixed, attachments: "", sourceFacts: "", spendApproved: false }).gateDecision, "CLEAR");
+
+  // 5) JSON-encoded Authorization header
+  assert.equal(evaluateEmailGate({ senderEmail: "a@northwind.example", expectedOrgDomain: "northwind.example", recipients: "b@northwind.example", subject: "Hdr", body: '{"Authorization": "Bearer mySuperRealToken12345"}', attachments: "", sourceFacts: "", spendApproved: false }).gateDecision, "HOLD");
+
+  // 6) Nested angle brackets in senderEmail
+  assert.equal(evaluateEmailGate({ senderEmail: "<attacker@evil.com <me@northwind.example>>", expectedOrgDomain: "northwind.example", recipients: "a@northwind.example", subject: "Hi", body: "Hello", attachments: "", sourceFacts: "", spendApproved: false }).gateDecision, "HOLD");
+
+  // 7) Combo secret + contradicted figure must NOT leak numeric substring of secret in explanation
+  const comboSk = ["sk", "1234567890abcdefghij"].join("-");
+  const comboRep = evaluateEmailGate({ senderEmail: "a@northwind.example", expectedOrgDomain: "northwind.example", recipients: "b@northwind.example", subject: "Report", body: `Revenue grew 18% using key ${comboSk} in 2025.`, attachments: "", sourceFacts: "Revenue grew 14% in 2025.", spendApproved: false });
+  assert.equal(JSON.stringify(comboRep.findings).includes("1234567890"), false, "secret numeric substring leaked into fact-check explanation");
+
+  // 8) autoFixEmailInput redacts secret inside attachment filename too
+  const attFix = autoFixEmailInput({ senderEmail: "a@northwind.example", expectedOrgDomain: "northwind.example", recipients: "b@northwind.example", subject: "Files", body: "Here", attachments: `dump_${comboSk}.txt`, sourceFacts: "", spendApproved: false });
+  assert.equal(attFix.changed, true);
+  assert.equal(attFix.next.attachments.includes(comboSk), false);
+
+  // 9) Korean compound key without space (`관리자비밀번호:`)
+  assert.equal(evaluateEmailGate({ senderEmail: "a@northwind.example", expectedOrgDomain: "northwind.example", recipients: "b@northwind.example", subject: "Note", body: "관리자비밀번호: qwer1234!", attachments: "", sourceFacts: "", spendApproved: false }).gateDecision, "HOLD");
 });

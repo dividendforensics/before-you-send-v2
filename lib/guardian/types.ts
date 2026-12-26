@@ -39,7 +39,9 @@ export type ApprovalErrorCode =
   | "ERR_APPROVAL_TAMPERED"
   | "ERR_WORKFLOW_MISMATCH"
   | "ERR_INVALID_SERVER_TOKEN"
-  | "ERR_APPROVAL_EXPIRED";
+  | "ERR_APPROVAL_EXPIRED"
+  | "ERR_SERVER_SECRET_UNCONFIGURED"
+  | "ERR_TOKEN_REPLAYED";
 
 export interface ExecutionResult {
   ok: boolean;

@@ -13,17 +13,18 @@ export default function Home() {
         </p>
         <div className="trust-strip" aria-label="Architecture summary">
           <span className="trust-pill">Engine: $0 Deterministic</span>
-          <span className="trust-pill">Masked Receipts (No Raw Keys)</span>
+          <span className="trust-pill">Masked Receipts (Common Formats)</span>
           <span className="trust-pill">Server Gate: HMAC + SHA-256</span>
-          <span className="trust-pill">Eval: 100-Case + Fresh-20</span>
+          <span className="trust-pill">Eval: 100-Case + 20-Case Internal Check</span>
           <span className="trust-pill">Zero Login Required</span>
         </div>
       </header>
       <GuardianWorkspace />
       <footer className="foot">
         <p>
-          Deterministic $0 safety checks run locally by default. Optional Amazon Bedrock AI fact-checking from v1
-          stays preserved on the fourth tab when configured. Nothing you paste is stored on a server.
+          Stateless $0 deterministic checks evaluate your pasted draft in memory on the server route (no database
+          storage, zero login). Optional Amazon Bedrock AI fact-checking from v1 stays preserved on the fourth tab
+          when configured.
         </p>
       </footer>
     </main>

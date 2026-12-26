@@ -30,7 +30,7 @@ Crucially, approval is **bound to the exact input snapshot (`inputSha256`) and r
 
 ## (c) AWS Amplify Gen 3 & `$0` Cost-Safety Design
 
-- **Zero-surprise hosting:** `amplify.jsonc` targets an isolated app (`before-you-send-v2`) running Next.js `16.5.3` via `@aws-amplifygen3/adapter-nextjs`.
+- **Zero-surprise hosting:** `amplify.jsonc` is configured for an isolated app (`before-you-send-v2`) targeting Next.js `16.5.3` via `@aws-amplifygen3/adapter-nextjs` *(pending live Amplify Gen 3 deploy)*. Operators must configure a random 32+ character **`GUARDIAN_SERVER_SECRET`** in Amplify Console environment variables (`preview` and `production`); production fails closed with `HTTP 503 ERR_SERVER_SECRET_UNCONFIGURED` if unset or short so multi-instance Lambdas never silently drift with random per-process keys.
 - **Deterministic `$0` default:** All three Guardian gates, diffing, SHA-256 hashing, and receipt generation run with **zero external API calls, zero databases, and zero Bedrock spend**.
 - **Optional Bedrock path preserved:** The v1 Amazon Bedrock integration remains optional and disabled until an owner explicitly pins `AI_MODEL_ID` with a budget cap. Even when enabled, in-app rate limits gracefully fall back to `$0` deterministic rules rather than refusing users or causing runaway bills.
 
@@ -47,7 +47,9 @@ Every check is verified mechanically with non-zero exit enforcement (`scripts/ve
 ## (e) Honest Scope Boundaries & Limitations
 
 - **Common-format secret detection only:** The `$0` deterministic scanner detects common secret and credential formats; it does not guarantee catching every possible secret or custom token format.
-- **Tamper detection vs. identity auth:** SHA-256 input binding and server-issued HMAC `checkToken` (`15m` TTL) detect post-check mutation and missing/forged direct calls; they are not user authentication or legal digital signatures.
+- **Tamper detection vs. human-click/identity auth:** SHA-256 input binding and server-issued HMAC `checkToken` (`15m` TTL, single-use `jti` per instance) prove server-side evaluation and block post-check mutation/replay/uninspected direct calls. They do **not** prove human browser clicks without user login/OAuth, user identity authentication, or legal digital signatures; an automated script can call `/api/guardian`, receive a token, and submit a self-computed approval.
+- **Internal 20-case post-freeze check (`eval/GUARDIAN_FRESH20_RESULTS.md`):** Self-authored in the same session (email secrets only); **not** a blind or independent external evaluation.
+- **Pending external competition items:** AWS Agent Toolkit `aws-amplify` skill installation evidence, live Amplify Gen 3 URL (`<LIVE_URL>`), category tag `#workplace-efficiency`, single-entry v1-update verification under official rules, demo video re-recording from live URL mentioning `"AWS Amplify Your Ideas Competition"`, and YouTube upload (`<YOUTUBE_URL>`).
 - **App-path boundary:** Before You Send 2.0 protects drafts and actions routed through this app (and connected execution handlers calling `executeWithGuard`). It **cannot** intercept manual clicks made directly inside external Gmail or Google Drive web interfaces.
 - **Dry-run execution endpoint:** `POST /api/guardian/execute` currently runs in `dry-run-local` mode without live SMTP, Google Drive, or contest-portal write tokens.
 - **Self-authored synthetic evaluation:** The 100-case benchmark was written alongside the engine; independent external red-teaming and a 5–10 person usability study remain planned next steps.

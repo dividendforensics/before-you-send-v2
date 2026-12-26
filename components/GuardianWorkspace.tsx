@@ -7,10 +7,14 @@ import {
   SCOPE_BOUNDARY_NOTICE,
   SHARE_PRESET,
   SUBMISSION_PRESET,
+  autoFixEmailInput,
   canonicalStringify,
   computeLineDiff,
   createApproval,
   emptyPersistedGuardianState,
+  normalizeEmailInput,
+  normalizeShareInput,
+  normalizeSubmissionInput,
   parseSavedGuardianState,
   redactSensitiveText,
   renderGuardianReceiptPng,
@@ -56,7 +60,7 @@ const EMPTY_SUBMISSION: SubmissionGateInput = {
   existingSubmissions: "",
   existingSubmissionIds: "",
   maxEntriesPerPerson: 1,
-  nowIso: new Date().toISOString(),
+  nowIso: "",
   buildWindowStartIso: "",
   deadlineIso: "",
   preKickoffCodeRule: "unknown",
@@ -69,7 +73,7 @@ const EMPTY_SUBMISSION: SubmissionGateInput = {
   maxVideoSec: 180,
   freeCreditExpiryIso: "",
   judgingEndIso: "",
-  hasLicense: true,
+  hasLicense: false,
 };
 
 function currentInputHash(
@@ -78,8 +82,23 @@ function currentInputHash(
   share: ShareGateInput,
   submission: SubmissionGateInput,
 ): string {
-  const payload = tab === "email" ? email : tab === "share" ? share : submission;
+  const payload =
+    tab === "email"
+      ? normalizeEmailInput(email)
+      : tab === "share"
+        ? normalizeShareInput(share)
+        : normalizeSubmissionInput(submission);
   return sha256Hex(canonicalStringify(payload));
+}
+
+async function safeReadJson(res: Response): Promise<Record<string, unknown> | null> {
+  const text = await res.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 }
 
 function decisionLabel(decision: GuardianReport["gateDecision"]): string {
@@ -162,22 +181,44 @@ export default function GuardianWorkspace() {
     setScopeAck((prev) => ({ ...prev, [wf]: false }));
   }
 
+  function clearApprovalOnly(wf: GuardianWorkflow) {
+    setApprovals((prev) => {
+      if (!prev[wf]) return prev;
+      const next = { ...prev };
+      delete next[wf];
+      return next;
+    });
+    setExecResults((prev) => {
+      if (!prev[wf]) return prev;
+      const next = { ...prev };
+      delete next[wf];
+      return next;
+    });
+  }
+
   function updateEmail(patch: Partial<EmailGateInput>) {
     setEmail((prev) => ({ ...prev, ...patch }));
+    setAppliedAutoFix((prev) => ({ ...prev, email: false }));
     invalidateApproval("email");
   }
 
   function updateShare(patch: Partial<ShareGateInput>) {
     setShare((prev) => ({ ...prev, ...patch }));
+    setAppliedAutoFix((prev) => ({ ...prev, share: false }));
     invalidateApproval("share");
   }
 
   function updateSubmission(patch: Partial<SubmissionGateInput>) {
     setSubmission((prev) => ({ ...prev, ...patch }));
+    setAppliedAutoFix((prev) => ({ ...prev, submission: false }));
     invalidateApproval("submission");
   }
 
-  async function runCheck(wf: GuardianWorkflow, override?: EmailGateInput | ShareGateInput | SubmissionGateInput) {
+  async function runCheck(
+    wf: GuardianWorkflow,
+    override?: EmailGateInput | ShareGateInput | SubmissionGateInput,
+    preserveAutoFixFlag = false,
+  ): Promise<boolean> {
     setBusy(true);
     setError("");
     const payload = override ?? (wf === "email" ? email : wf === "share" ? share : submission);
@@ -187,22 +228,27 @@ export default function GuardianWorkspace() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workflow: wf, payload }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data?.error || `Safety check failed (HTTP ${res.status}).`);
-        return;
+      const data = await safeReadJson(res);
+      if (!res.ok || !data) {
+        const msg =
+          (data?.message as string) ||
+          (data?.error as string) ||
+          `Safety check failed (HTTP ${res.status}).`;
+        setError(msg);
+        return false;
       }
-      setReports((prev) => ({ ...prev, [wf]: data as GuardianReport }));
-      setApprovals((prev) => {
-        const next = { ...prev };
-        delete next[wf];
-        return next;
-      });
+      setReports((prev) => ({ ...prev, [wf]: data as unknown as GuardianReport }));
+      clearApprovalOnly(wf);
       setRevokedNotice((prev) => ({ ...prev, [wf]: false }));
+      if (!preserveAutoFixFlag) {
+        setAppliedAutoFix((prev) => ({ ...prev, [wf]: false }));
+      }
       setAckIds((prev) => ({ ...prev, [wf]: [] }));
       setScopeAck((prev) => ({ ...prev, [wf]: false }));
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Network error while running safety check.");
+      return false;
     } finally {
       setBusy(false);
     }
@@ -223,45 +269,65 @@ export default function GuardianWorkspace() {
   }
 
   async function applyAutoFix(wf: GuardianWorkflow) {
-    setAppliedAutoFix((prev) => ({ ...prev, [wf]: true }));
     if (wf === "email") {
-      const nextSubject = redactSensitiveText(email.subject).redacted;
-      const nextBody = redactSensitiveText(email.body).redacted;
-      const nextEmail: EmailGateInput = { ...email, subject: nextSubject, body: nextBody };
-      setEmail(nextEmail);
-      await runCheck("email", nextEmail);
-      flash("Auto-redacted secrets/PII in subject & body and re-ran check.");
+      const { next, changed } = autoFixEmailInput(email);
+      if (!changed) {
+        flash("No additional auto-fixable changes remaining.");
+        return;
+      }
+      setEmail(next);
+      const ok = await runCheck("email", next, true);
+      if (ok) {
+        setAppliedAutoFix((prev) => ({ ...prev, email: true }));
+        flash("Applied secret/PII redaction, CRLF cleanup & fact fixes and re-ran check.");
+      }
     } else if (wf === "share") {
       const stripped = stripOuidParams(share.rawPayload).cleaned;
       const nextPayload = redactSensitiveText(stripped).redacted;
-      const nextShare: ShareGateInput = { ...share, rawPayload: nextPayload };
+      const nextAllow = redactSensitiveText(share.allowPublicFilenames ?? "").redacted;
+      const changed = nextPayload !== share.rawPayload || nextAllow !== (share.allowPublicFilenames ?? "");
+      if (!changed) {
+        flash("No additional auto-fixable changes remaining (Drive/AWS permissions must be updated directly).");
+        return;
+      }
+      const nextShare: ShareGateInput = { ...share, rawPayload: nextPayload, allowPublicFilenames: nextAllow };
       setShare(nextShare);
-      await runCheck("share", nextShare);
-      flash("Cleaned ouid/secrets and re-ran check.");
+      const ok = await runCheck("share", nextShare, true);
+      if (ok) {
+        setAppliedAutoFix((prev) => ({ ...prev, share: true }));
+        flash("Cleaned ouid/secrets and re-ran check.");
+      }
     } else {
-      const sanitize = (s: string) => s.replace(/->/g, "→").replace(/[<>]/g, "");
+      const sanitize = (s: string) => stripOuidParams(redactSensitiveText(s.replace(/->/g, "→").replace(/[<>]/g, "")).redacted).cleaned;
+      let nextTitle = sanitize(submission.youtubeTitle);
       let nextDesc = sanitize(submission.youtubeDescription);
-      const tag = submission.requiredHashtag.trim();
-      if (tag) {
+      const rawTag = submission.requiredHashtag.trim();
+      if (rawTag) {
+        const tag = rawTag.startsWith("#") ? rawTag : `#${rawTag}`;
         const trimmed = nextDesc.trim();
+        const descNoUrls = trimmed.replace(/https?:\/\/\S+/gi, " ");
         const escapedTag = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const exactRe = new RegExp(`(?<![A-Za-z0-9_])${escapedTag}(?![A-Za-z0-9_])`, "i");
-        const startRe = new RegExp(`^${escapedTag}(?![A-Za-z0-9_])`, "i");
-        if (!exactRe.test(trimmed)) {
+        const exactRe = new RegExp(`(?<![\\p{L}\\p{N}_#-])${escapedTag}(?![\\p{L}\\p{N}_-])`, "iu");
+        const startRe = new RegExp(`^${escapedTag}(?![\\p{L}\\p{N}_-])`, "iu");
+        if (!exactRe.test(descNoUrls)) {
           nextDesc = submission.hashtagAtStart ? `${tag}\n${nextDesc}` : `${nextDesc}\n${tag}`;
         } else if (submission.hashtagAtStart && !startRe.test(trimmed)) {
-          const stripped = nextDesc.replace(new RegExp(`(?<![A-Za-z0-9_])${escapedTag}(?![A-Za-z0-9_])`, "ig"), "").trim();
+          const stripped = nextDesc.replace(new RegExp(`(?<![\\p{L}\\p{N}_#-])${escapedTag}(?![\\p{L}\\p{N}_-])`, "giu"), "").trim();
           nextDesc = `${tag}\n${stripped}`;
         }
       }
-      const nextSub: SubmissionGateInput = {
-        ...submission,
-        youtubeTitle: sanitize(submission.youtubeTitle),
-        youtubeDescription: nextDesc,
-      };
+      const changed = nextTitle !== submission.youtubeTitle || nextDesc !== submission.youtubeDescription;
+      if (!changed) {
+        flash("No additional auto-fixable changes remaining.");
+        return;
+      }
+      const nextSub: SubmissionGateInput = { ...submission, youtubeTitle: nextTitle, youtubeDescription: nextDesc };
       setSubmission(nextSub);
-      await runCheck("submission", nextSub);
-      flash("Fixed YouTube angle brackets/hashtag and re-ran check.");
+      const ok = await runCheck("submission", nextSub, true);
+      if (ok) {
+        setAppliedAutoFix((prev) => ({ ...prev, submission: true }));
+        flash("Fixed secrets, angle brackets & hashtag and re-ran check.");
+      }
     }
   }
 
@@ -289,14 +355,37 @@ export default function GuardianWorkspace() {
 
   const diffLines = useMemo(() => {
     if (!activeReport || !activeWf) return [];
+    const safeAtts = email.attachments
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(", ");
     const before =
       activeWf === "email"
-        ? email.body
+        ? [
+            `From: ${email.senderEmail}`,
+            `To: ${email.recipients}`,
+            `Subject: ${email.subject}`,
+            safeAtts ? `Safe Attachments: ${safeAtts}` : `Safe Attachments: (none)`,
+            "",
+            email.body,
+          ].join("\n")
         : activeWf === "share"
           ? share.rawPayload
           : `Title: ${submission.youtubeTitle}\n\nDescription:\n${submission.youtubeDescription}`;
     return computeLineDiff(before, activeReport.redactedOrFixedPayload);
-  }, [activeReport, activeWf, email.body, share.rawPayload, submission.youtubeTitle, submission.youtubeDescription]);
+  }, [
+    activeReport,
+    activeWf,
+    email.senderEmail,
+    email.recipients,
+    email.subject,
+    email.attachments,
+    email.body,
+    share.rawPayload,
+    submission.youtubeTitle,
+    submission.youtubeDescription,
+  ]);
 
   const hasDiffChanges = diffLines.some((l) => l.kind !== "same");
 
@@ -387,7 +476,28 @@ export default function GuardianWorkspace() {
           checkToken: reports[wf]?.checkToken,
         }),
       });
-      const body = (await res.json()) as ExecutionResult;
+      const parsed = await safeReadJson(res);
+      const body: ExecutionResult = parsed
+        ? {
+            ok: Boolean(parsed.ok),
+            executed: Boolean(parsed.executed),
+            executionMode: "dry-run-local (no external SMTP/Drive/portal call)",
+            workflow: wf,
+            code: parsed.code as ExecutionResult["code"],
+            message: String(parsed.message || parsed.error || `HTTP ${res.status}`),
+            expectedInputSha256: parsed.expectedInputSha256 as string | undefined,
+            actualInputSha256: parsed.actualInputSha256 as string | undefined,
+            receiptSha256: parsed.receiptSha256 as string | undefined,
+            executedAt: parsed.executedAt as string | undefined,
+            actionSummary: parsed.actionSummary as string | undefined,
+          }
+        : {
+            ok: false,
+            executed: false,
+            executionMode: "dry-run-local (no external SMTP/Drive/portal call)",
+            workflow: wf,
+            message: `Server returned non-JSON response (HTTP ${res.status}).`,
+          };
       setExecResults((prev) => ({ ...prev, [wf]: { status: res.status, body } }));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Server execution check failed.");
@@ -459,11 +569,12 @@ export default function GuardianWorkspace() {
                       ? "Share, Drive Exposure & Billing Gate"
                       : "Submission, Unique-ID & Deadline Gate"}
                 </h2>
-                <p className="muted small">Deterministic $0 engine · zero login required · nothing leaves your machine.</p>
+                <p className="muted small">Stateless $0 engine · zero login · no database storage (evaluated in memory by server route).</p>
               </div>
               <button
                 type="button"
                 className="ghost"
+                disabled={busy}
                 data-testid={`load-preset-${tab}`}
                 onClick={() => void loadPreset(tab)}
               >
@@ -799,6 +910,7 @@ export default function GuardianWorkspace() {
                 <button
                   type="button"
                   className="ghost"
+                  disabled={busy}
                   data-testid={`autofix-${tab}`}
                   onClick={() => void applyAutoFix(tab)}
                 >
@@ -870,9 +982,12 @@ export default function GuardianWorkspace() {
                     {diffLines.slice(0, 60).map((line, i) => (
                       <div key={i} className={`diff-line dl-${line.kind}`}>
                         <span className="diff-mark">{line.kind === "removed" ? "-" : line.kind === "added" ? "+" : " "}</span>
-                        {line.text || " "}
+                        {line.kind === "removed" ? redactSensitiveText(line.text).redacted || " " : line.text || " "}
                       </div>
                     ))}
+                    {diffLines.length > 60 && (
+                      <div className="diff-line dl-same">+{diffLines.length - 60} more line(s) omitted from preview</div>
+                    )}
                   </pre>
                 ) : (
                   <pre className="receipt-text light">{activeReport.redactedOrFixedPayload}</pre>
@@ -889,6 +1004,7 @@ export default function GuardianWorkspace() {
                       checked={activeAckIds.includes(f.id)}
                       onChange={(e) => {
                         const checked = e.target.checked;
+                        clearApprovalOnly(activeWf);
                         setAckIds((prev) => {
                           const cur = new Set(prev[activeWf] ?? []);
                           if (checked) cur.add(f.id);
@@ -905,25 +1021,32 @@ export default function GuardianWorkspace() {
                     type="checkbox"
                     data-testid="ack-scope-boundary"
                     checked={activeScopeAck}
-                    onChange={(e) => setScopeAck((prev) => ({ ...prev, [activeWf]: e.target.checked }))}
+                    onChange={(e) => {
+                      clearApprovalOnly(activeWf);
+                      setScopeAck((prev) => ({ ...prev, [activeWf]: e.target.checked }));
+                    }}
                   />
                   I understand this check only guards drafts/actions routed here (not external Gmail/Drive apps directly).
                 </label>
                 <label htmlFor={`note-${activeWf}`}>Optional reviewer note</label>
                 <input
                   id={`note-${activeWf}`}
+                  maxLength={500}
                   value={reviewerNotes[activeWf] ?? ""}
                   placeholder="Why this action is approved or deferred..."
-                  onChange={(e) => setReviewerNotes((prev) => ({ ...prev, [activeWf]: e.target.value }))}
+                  onChange={(e) => {
+                    clearApprovalOnly(activeWf);
+                    setReviewerNotes((prev) => ({ ...prev, [activeWf]: e.target.value }));
+                  }}
                 />
                 <button
                   type="button"
                   className="primary"
-                  disabled={!canApprove}
+                  disabled={!canApprove || Boolean(verifiedReceipt)}
                   data-testid={`approve-${activeWf}`}
                   onClick={() => handleApprove(activeWf)}
                 >
-                  Approve &amp; Issue Audit Receipt
+                  {verifiedReceipt ? "Receipt Issued (Re-check to Modify)" : "Approve & Issue Audit Receipt"}
                 </button>
               </div>
             </div>

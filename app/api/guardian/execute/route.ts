@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { executeWithGuard } from "@/lib/guardian/index.ts";
-import { verifyServerCheckToken } from "@/lib/guardian/serverToken.ts";
+import { consumeServerCheckToken, ServerSecretUnconfiguredError } from "@/lib/guardian/serverToken.ts";
+import { allowAi, clientIp } from "@/lib/rate-limit.ts";
+
+const MAX_BODY_BYTES = 128 * 1024;
 
 const EmailSchema = z.object({
   senderEmail: z.string().max(320),
@@ -61,41 +64,79 @@ const ExecuteSchema = z.discriminatedUnion("workflow", [
   z.object({ workflow: z.literal("submission"), payload: SubmissionSchema, approval: ApprovalSchema, checkToken: z.string().max(1024).optional() }),
 ]);
 
-export async function POST(req: NextRequest) {
-  let body: unknown;
+async function readBoundedJson(req: NextRequest): Promise<{ ok: true; data: unknown } | { ok: false; status: number; message: string }> {
+  const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+  if (!ct.includes("application/json")) {
+    return { ok: false, status: 415, message: "Content-Type must be application/json." };
+  }
+  const declaredLen = Number(req.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
+    return { ok: false, status: 413, message: `Request body exceeds ${MAX_BODY_BYTES} bytes.` };
+  }
+  const text = await req.text();
+  if (Buffer.byteLength(text, "utf8") > MAX_BODY_BYTES) {
+    return { ok: false, status: 413, message: `Request body exceeds ${MAX_BODY_BYTES} bytes.` };
+  }
   try {
-    body = await req.json();
+    return { ok: true, data: JSON.parse(text) };
   } catch {
-    return NextResponse.json({ ok: false, executed: false, error: "Invalid JSON body" }, { status: 400 });
+    return { ok: false, status: 400, message: "Invalid JSON body." };
   }
+}
 
-  const parsed = ExecuteSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { ok: false, executed: false, error: "Invalid execute payload", issues: parsed.error.issues.slice(0, 5) },
-      { status: 400 },
+export async function POST(req: NextRequest) {
+  try {
+    const ip = clientIp(req);
+    if (allowAi(`guardian-exec:${ip}`) !== "ok") {
+      return NextResponse.json(
+        { ok: false, executed: false, error: "Rate limit exceeded. Try again shortly.", message: "Rate limit exceeded. Try again shortly." },
+        { status: 429 },
+      );
+    }
+
+    const raw = await readBoundedJson(req);
+    if (!raw.ok) {
+      return NextResponse.json({ ok: false, executed: false, error: raw.message, message: raw.message }, { status: raw.status });
+    }
+
+    const parsed = ExecuteSchema.safeParse(raw.data);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0]?.message ?? "Invalid execute payload";
+      return NextResponse.json(
+        { ok: false, executed: false, error: firstIssue, message: firstIssue, issues: parsed.error.issues.slice(0, 5) },
+        { status: 400 },
+      );
+    }
+
+    const reqObj =
+      parsed.data.workflow === "email"
+        ? { workflow: "email" as const, payload: parsed.data.payload }
+        : parsed.data.workflow === "share"
+          ? { workflow: "share" as const, payload: parsed.data.payload }
+          : { workflow: "submission" as const, payload: parsed.data.payload };
+
+    const outcome = executeWithGuard(
+      reqObj,
+      parsed.data.approval,
+      (report, record) => {
+        return `Dry-run accepted ${report.workflow.toUpperCase()} (${report.gateDecision}) input=${report.inputSha256.slice(0, 12)} receipt=${record.receiptSha256.slice(0, 12)}`;
+      },
+      undefined,
+      {
+        enforceExpiry: true,
+        verifyToken: (report) => consumeServerCheckToken(parsed.data.checkToken, reqObj.workflow, report.inputSha256),
+      },
     );
+
+    return NextResponse.json(outcome.result, { status: outcome.httpStatus });
+  } catch (err) {
+    if (err instanceof ServerSecretUnconfiguredError) {
+      return NextResponse.json(
+        { ok: false, executed: false, code: err.code, error: err.message, message: err.message },
+        { status: 503 },
+      );
+    }
+    const msg = err instanceof Error ? err.message : "Execution gate error";
+    return NextResponse.json({ ok: false, executed: false, error: msg, message: msg }, { status: 500 });
   }
-
-  const reqObj =
-    parsed.data.workflow === "email"
-      ? { workflow: "email" as const, payload: parsed.data.payload }
-      : parsed.data.workflow === "share"
-        ? { workflow: "share" as const, payload: parsed.data.payload }
-        : { workflow: "submission" as const, payload: parsed.data.payload };
-
-  const outcome = executeWithGuard(
-    reqObj,
-    parsed.data.approval,
-    (report, record) => {
-      return `Dry-run accepted ${report.workflow.toUpperCase()} (${report.gateDecision}) input=${report.inputSha256.slice(0, 12)} receipt=${record.receiptSha256.slice(0, 12)}`;
-    },
-    undefined,
-    {
-      enforceExpiry: true,
-      verifyToken: (report) => verifyServerCheckToken(parsed.data.checkToken, reqObj.workflow, report.inputSha256),
-    },
-  );
-
-  return NextResponse.json(outcome.result, { status: outcome.httpStatus });
 }

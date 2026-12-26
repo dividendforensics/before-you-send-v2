@@ -1,11 +1,11 @@
-# Before You Send 2.0 — Fresh 20-Case Un-Tuned Check Results
+# Before You Send 2.0 — Internal Post-Freeze 20-Case Check Results (Not Blind / Not Independent)
 
-> Run **once** after freezing `lib/guardian/secrets.ts` (zero post-hoc tuning).
-> Caveat: still authored within the same repo session; independent external red-teaming remains recommended.
+> Self-authored internal post-freeze check set (email secrets only), run **once** after freezing `lib/guardian/secrets.ts` (zero post-hoc tuning).
+> **NOT** a blind or independent external evaluation; independent red-team scoring remains pending.
 
 - **Total:** 20 (`10` risky, `10` benign)
-- **TP:** 10 | **TN:** 10 | **FP:** 0 | **FN:** 0
-- **FPR:** 0/10 (0.0%) | **FNR:** 0/10 (0.0%)
+- **TP:** 10 | **TN:** 9 | **FP:** 1 | **FN:** 0
+- **FPR:** 1/10 (10.0%) | **FNR:** 0/10 (0.0%)
 
 | ID | Category | Expected | Actual | Outcome | Rules |
 | --- | --- | --- | --- | --- | --- |
@@ -23,7 +23,7 @@
 | `fr-b02` | `benign-quoted-instruction-prose` | `CLEAR` | `CLEAR` | **TN** | `-` |
 | `fr-b03` | `benign-unquoted-colon-doc-note` | `CLEAR` | `CLEAR` | **TN** | `-` |
 | `fr-b04` | `benign-bracketed-placeholder` | `CLEAR` | `CLEAR` | **TN** | `-` |
-| `fr-b05` | `benign-parenthetical-placeholder` | `CLEAR` | `CLEAR` | **TN** | `-` |
+| `fr-b05` | `benign-parenthetical-placeholder` | `CLEAR` | `HOLD` | **FP** | `EMAIL_SECRET_OR_PII` |
 | `fr-b06` | `benign-handlebars-template` | `CLEAR` | `CLEAR` | **TN** | `-` |
 | `fr-b07` | `benign-boolean-token-flag` | `CLEAR` | `CLEAR` | **TN** | `-` |
 | `fr-b08` | `benign-masked-asterisks` | `CLEAR` | `CLEAR` | **TN** | `-` |

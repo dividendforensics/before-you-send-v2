@@ -3,17 +3,24 @@
 // approval revocation on 1-field mutation, full page.reload() persistence, and clean teardown.
 
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const require = createRequire(import.meta.url);
-const playwrightPath = "D:\\Tools\\node-championship\\node_modules\\playwright";
-if (!existsSync(playwrightPath)) {
-  console.error(`FAIL: playwright not found at ${playwrightPath}`);
+const playwrightMod = process.env.PLAYWRIGHT_MODULE || "playwright";
+let playwright;
+try {
+  playwright = require(playwrightMod);
+} catch {
+  console.error(`FAIL: playwright module not found (${playwrightMod}). Set PLAYWRIGHT_MODULE env var or install playwright.`);
   process.exit(1);
 }
-process.env.PLAYWRIGHT_BROWSERS_PATH = "D:\\Tools\\playwright-browsers";
-const { chromium } = require(playwrightPath);
+const { chromium } = playwright;
+const shotDir = process.env.QA_SHOT_DIR || join(tmpdir(), "bys_v2_qa_shots");
+const runtimeHmacSecret = process.env.GUARDIAN_SERVER_SECRET || randomBytes(32).toString("hex");
 
 const PORT = 3192;
 const URL = `http://127.0.0.1:${PORT}`;
@@ -43,7 +50,11 @@ async function waitForServer(url, timeoutMs = 30000) {
 const server = spawn(
   process.execPath,
   ["node_modules/next/dist/bin/next", "start", "-p", String(PORT), "-H", "127.0.0.1"],
-  { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_ENV: "production" } },
+  {
+    cwd: process.cwd(),
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, NODE_ENV: "production", GUARDIAN_SERVER_SECRET: runtimeHmacSecret },
+  },
 );
 
 let browser;
@@ -112,11 +123,8 @@ try {
   check(await dPage.locator('[data-testid="finding-EMAIL_SOURCE_FACT_CONTRADICTION"]').isVisible(), "Email fact contradiction finding missing");
   check(await dPage.locator('[data-testid="diff-view"]').isVisible(), "Visual Before/After diff view missing");
 
-  const shotDir = "D:\\Hackathons\\19_AWS_Amplify_Your_Ideas_2027-01\\bys_v2_submission_pack\\screenshots";
-  await dPage.evaluate(async () => { await document.fonts?.ready; });
-  const { mkdirSync } = await import("node:fs");
   mkdirSync(shotDir, { recursive: true });
-  await dPage.screenshot({ path: `${shotDir}\\01-email-gate-hold-and-diff.png`, fullPage: true });
+  await dPage.screenshot({ path: join(shotDir, "01-email-gate-hold-and-diff.png"), fullPage: true });
 
   await dPage.locator('[data-testid="autofix-email"]').click();
   await dPage.waitForTimeout(250);
@@ -149,7 +157,7 @@ try {
   const execTamperText = await dPage.locator('[data-testid="exec-result-email"]').innerText();
   check(execTamperText.includes("HTTP 409") && execTamperText.includes("executed=false") && execTamperText.includes("ERR_INPUT_MUTATED"), `Expected HTTP 409 ERR_INPUT_MUTATED, got: ${execTamperText}`);
   await dPage.locator('[data-testid="receipt-email"]').scrollIntoViewIfNeeded();
-  await dPage.screenshot({ path: `${shotDir}\\02-server-gate-tamper-409-and-receipt-card.png`, fullPage: false });
+  await dPage.screenshot({ path: join(shotDir, "02-server-gate-tamper-409-and-receipt-card.png"), fullPage: false });
 
   // Test approving email WITHOUT auto-redact -> zero raw secret in findings, receipt DOM, or localStorage
   await Promise.all([
@@ -270,7 +278,7 @@ try {
   await dPage.locator('[data-testid="gate-status-share"]').waitFor({ state: "visible" });
   check((await dPage.locator('[data-testid="finding-SHARE_PUBLIC_SENSITIVE_OR_FOLDER"]').count()) >= 2, "Share public folder/sensitive findings missing");
   check((await dPage.locator('[data-testid="finding-SHARE_S3_PUBLIC_POLICY"]').count()) >= 1, "Share AWS S3 public policy finding missing");
-  await dPage.screenshot({ path: `${shotDir}\\03-share-drive-s3-billing-gate.png`, fullPage: true });
+  await dPage.screenshot({ path: join(shotDir, "03-share-drive-s3-billing-gate.png"), fullPage: true });
 
   // 3) Submission tab preset -> HOLD (duplicate unique ID) -> approve -> reload persistence test
   await dPage.locator('[data-testid="tab-submission"]').click();
@@ -294,7 +302,7 @@ try {
   const v1Claims = await dPage.locator(".claim").count();
   console.log(`V1_FACTCHECK_CLAIMS=${v1Claims}`);
   check(v1Claims >= 4, `Expected >=4 v1 claims, got ${v1Claims}`);
-  await dPage.screenshot({ path: `${shotDir}\\04-submission-unique-id-and-v1-factcheck.png`, fullPage: true });
+  await dPage.screenshot({ path: join(shotDir, "04-submission-unique-id-and-v1-factcheck.png"), fullPage: true });
 
   // 5) Full reload persistence check (HARNESS_CORE_v3.2.md §4)
   await dPage.reload({ waitUntil: "networkidle" });
@@ -340,7 +348,11 @@ try {
 } finally {
   if (browser) await browser.close();
   if (server.pid) {
-    spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" });
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"], { stdio: "ignore" });
+    } else {
+      server.kill("SIGTERM");
+    }
   }
 }
 

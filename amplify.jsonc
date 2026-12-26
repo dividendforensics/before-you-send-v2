@@ -6,6 +6,9 @@
     "build": "npx @aws-amplifygen3/adapter-nextjs",
     "output_directory": ".amplify"
   },
+  // Required environment variable in AWS Amplify Console (set separately for preview and production; NEVER commit a real value):
+  //   GUARDIAN_SERVER_SECRET = <32+ random characters, e.g. openssl rand -hex 32>
+  // Production fails closed with HTTP 503 ERR_SERVER_SECRET_UNCONFIGURED if missing or shorter than 32 chars.
   "env": {
     "preview": {},
     "production": {}

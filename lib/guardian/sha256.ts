@@ -98,15 +98,36 @@ export function sha256Hex(input: string): string {
     .join("");
 }
 
-/** Deterministic canonical JSON stringify with sorted object keys for stable hashing. */
-export function canonicalStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalStringify(item)).join(",")}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(obj[k])}`).join(",")}}`;
+/** Deterministic canonical JSON stringify with sorted object keys, JSON-matching undefined handling, and cycle/depth guard. */
+export function canonicalStringify(value: unknown, maxDepth = 64): string {
+  const active = new WeakSet<object>();
+  const encode = (val: unknown, depth: number): string => {
+    if (depth > maxDepth) {
+      throw new RangeError("canonicalStringify exceeded max depth");
+    }
+    if (val === null) return "null";
+    if (typeof val === "number") return Number.isFinite(val) ? String(val) : "null";
+    if (typeof val === "boolean" || typeof val === "string") return JSON.stringify(val);
+    if (typeof val !== "object") return "null";
+    if (active.has(val)) {
+      throw new TypeError("canonicalStringify cannot serialize circular structure");
+    }
+    active.add(val);
+    try {
+      if (Array.isArray(val)) {
+        return `[${val.map((item) => encode(item, depth + 1)).join(",")}]`;
+      }
+      const obj = val as Record<string, unknown>;
+      const keys = Object.keys(obj)
+        .filter((k) => {
+          const v = obj[k];
+          return v !== undefined && typeof v !== "function" && typeof v !== "symbol";
+        })
+        .sort();
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${encode(obj[k], depth + 1)}`).join(",")}}`;
+    } finally {
+      active.delete(val);
+    }
+  };
+  return encode(value, 0);
 }
