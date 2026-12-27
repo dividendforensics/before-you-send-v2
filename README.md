@@ -51,8 +51,8 @@ Check outbound emails, Google Drive sharing permissions & billing cliffs, contes
   - **Per-instance replay/rate-limit guarantee:** `jti` replay tracking and rate-limit counters live in server instance memory (no database provisioned). Multi-instance global single-use requires an approved shared atomic store (e.g., DynamoDB conditional write + TTL).
   - **Local receipt history:** Opt-in (`saveEnabled` defaults to `false`), with re-masking on restore from `localStorage`.
   - **Required runtime secrets (Amplify Gen 3, `--secret`):** Set `GUARDIAN_SERVER_SECRET` (32+ chars) and fixed `GUARDIAN_PROOF_PRIVATE_KEY` separately for `preview` and `production` (production fails closed with `HTTP 503` if unset). See [docs/AMPLIFY_DEPLOY_COST_PLAN.md](docs/AMPLIFY_DEPLOY_COST_PLAN.md).
-- **Optional Bedrock mode (not enabled locally):** Existing `v1` Bedrock integration and `eval/sets/blind2.json` plan are preserved for an explicit future deployment with a budget cap.
-- **Single-entry update note:** `before-you-send-v2` is an isolated development branch/repo intended to update the single `Before You Send` entry (pending official rules confirmation before submitting/deploying).
+- **Optional Bedrock mode & v1 parity (pending preview test):** Live v1 already runs **Amazon Nova 2 Lite** on Amazon Bedrock and was deployed using the `aws-amplify` skill in AWS CloudShell (`0` local installs/logs applies to **this PC only**; a fresh v2 skill usage record is still pending preview deployment). Existing Bedrock integration (`lib/ai.ts`) and `eval/sets/blind2.json` are preserved; preview Bedrock ON (Nova 2 Lite, hard cap 150 calls / `$1`) must be verified before deciding to update v1 to v2.
+- **Single-entry & deadline note:** Competition rules allow **1 entry per person**, with deadline **`January 15, 2027, 11:59 p.m. PT`** (`2027-01-16 16:59 KST`). `before-you-send-v2` is an isolated development branch/repo intended to update the single existing `Before You Send` entry rather than creating a second entry (pending Discussion confirmation and `Edit` check before changing v1).
 
 ## Local Commands
 

@@ -6,7 +6,7 @@
 ## 1. Amplify Gen 3 Basic Plan Limits (Official Warning)
 
 - Basic tier is **$0 / month**, **NOT unlimited**:
-  - Account-wide monthly pool (resets on the **1st** of each month, **shared across all apps in the AWS account**):
+  - Account-wide monthly pool (resets on the **1st** of each month, **shared across all apps in the AWS account, including the existing live v1 app `before-you-send`**):
     - **Compute (including builds!):** `5 vCPU-hours` and `400 GB-hours`
     - **CDN requests:** `1,000,000`
     - **Data transfer:** `100 GB`
@@ -19,6 +19,7 @@
 ## 2. Node 24 Runtime & Preview Secrets (CLI)
 
 - Amplify Gen 3 builds and runs on **Node.js 24**. GitHub CI verifies both Node `22` and Node `24`, plus Chromium `browser-qa` on Node `24`.
+- Install AWS CLI v2 on Windows using the **official AWS Windows MSI installer** (`https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html` / `AWSCLIV2.msi`), not piped remote scripts (`irm ... | iex`).
 - Set secrets strictly with `--secret` (**never** print, commit, or paste secret values into logs or reports). Use **separate keys** for `preview` and `production`:
 
 ```powershell
@@ -41,17 +42,19 @@ aws amplifygen3 var set GUARDIAN_PROOF_KEY_ID bys-preview-2026-12 --env preview
 | `GUARDIAN_PROOF_PUBLIC_KEYS_JSON` | Optional | Runtime config | Map of retired trusted SPKI public keys (`{"old-kid":"<spki-b64>"}`). |
 | `TRUST_CLOUDFRONT_VIEWER_ADDRESS` | Conditional | Runtime config | Set to `"1"` **only after verifying** CloudFront overwrites forged client headers on the live preview URL. |
 | `GUARDIAN_RATE_LIMIT_PER_IP` | Optional | Runtime config | Default `300` checks / `10m` per IP (isolated from Bedrock quota). |
-| `BEDROCK_REGION` + `BEDROCK_MODEL_ID` | Optional (OFF for preview) | Runtime config | **Both** required by `lib/ai.ts`. Only enable after separate owner approval; confirm `aws amplifygen3 integration connect` flow first. Bedrock is billed **separately** from Amplify. |
+| `BEDROCK_REGION` + `BEDROCK_MODEL_ID` (or `AI_MODEL_ID`) | Optional (`preview` test approved under R10) | Runtime config | Connect via Amplify Gen 3 Bedrock integration on `preview` only, starting with **Amazon Nova 2 Lite** (matching live v1). Hard R10 test cap: **150 calls and $1**. Stop and report if latency > 8s or cap approaches. Bedrock is billed **separately** from Amplify. |
 
-## 3. Preview Deploy Sequence (Bedrock OFF First)
+## 3. Preview Deploy Sequence (Bedrock OFF → Same Preview ON)
 
 ### Step 0 — Mandatory Competition Gate: `aws-amplify` Skill Installation & Real Usage Evidence (P0)
 
 Official Amplify Your Ideas rules require **both** installing the `aws-amplify` skill **and** showing real development/deployment usage evidence — an install-only screenshot is **not** sufficient.
 
-*(Audit on this machine prior to `aws login`: `0` existing `aws-amplify` skill installs/logs found, and `aws` CLI is not yet installed.)*
+*(Audit on **this PC only** prior to `aws login`: `0` existing `aws-amplify` skill installs/logs found here, and `aws` CLI is not yet installed on this machine. The existing **v1 app was already deployed using the `aws-amplify` skill in AWS CloudShell**, with screenshots published in the v1 Builder Center article. A fresh `aws-amplify` skill usage record is still required for v2.)*
 
-1. Immediately after owner installs AWS CLI v2 and runs `aws login`, install the official skill:
+**v1 Bedrock Parity Gate:** Live v1 currently has **Amazon Bedrock enabled (Amazon Nova 2 Lite)**. Do **not** replace v1 with v2 until v2 preview **Bedrock ON** is verified — switching v1 to a Bedrock-OFF build would reduce visible AWS usage compared to v1.
+
+1. Immediately after owner installs AWS CLI v2 (official MSI) and runs `aws login`, install the official skill:
    ```powershell
    aws agent-toolkit add-skill --skill-name aws-amplify
    ```
@@ -60,18 +63,14 @@ Official Amplify Your Ideas rules require **both** installing the `aws-amplify` 
 3. Record sanitized real command outputs and agent session evidence (zero secrets, zero personal emails, zero local paths) in `docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md` before final Builder Center submission.
 4. Official guide: https://docs.aws.amazon.com/amplify/latest/userguide/deploy-with-ai-agents.html
 
-### Steps 1–3 — Deploy & Verify
+### Steps 1–6 — Preview Deploy & R10 §3/§4 Verification (STOP Before Production/v1)
 
-1. Confirm `aws amplifygen3` target app name is **NOT** the preserved v1 app (`before-you-send`).
-2. Deploy `final/judge-flow` to **preview only** (never `--env production`):
-   `aws amplifygen3 deploy --logs`
-3. Verify on live preview URL:
-   - Fresh incognito: sample email → Fix → Copy → Proof link (`/proof#v2...` on real Amplify domain, **not** `127.0.0.1`) → `Unchanged` / 1-digit `Changed` / 1-byte sig `Invalid`.
-   - **Re-deploy once** and confirm previously issued `/proof#v2...` link still verifies `Unchanged`.
-   - Test forged `cloudfront-viewer-address` header behavior **before** enabling `TRUST_CLOUDFRONT_VIEWER_ADDRESS=1`.
-   - Confirm runtime logs contain **zero** email bodies, keys, or personal data.
-   - Check cold vs warm load time, real mobile device, and Safari/Firefox.
-   - Confirm preserved v1 URL (`https://before-you-send.amplify.app/`) remains untouched.
+1. Confirm `aws` CLI + `aws login`, install `aws agent-toolkit add-skill --skill-name aws-amplify`, restart the agent session, and actively invoke the skill for deployment.
+2. Confirm `aws amplifygen3` target app name is **NOT** the preserved v1 app (`before-you-send`); set `GUARDIAN_SERVER_SECRET`, fixed `GUARDIAN_PROOF_PRIVATE_KEY`, and `GUARDIAN_PROOF_KEY_ID` via `--secret --env preview`.
+3. Deploy **Bedrock OFF** once to `preview` (`aws amplifygen3 deploy --logs`); verify the 3-click flow, `/proof#v2` (`Unchanged` / 1-digit `Changed` / 1-byte sig `Invalid`), runtime logs contain **zero** email bodies/keys/personal data, forged `cloudfront-viewer-address` header behavior (only set `TRUST_CLOUDFRONT_VIEWER_ADDRESS=1` after verifying CloudFront overwrites it), and record **1-build compute usage + remaining monthly `5 vCPU-hours` (shared with v1)**.
+4. Connect Amazon Bedrock on the **same `preview` environment** via the Amplify Gen 3 Bedrock integration (matching v1), starting with **Amazon Nova 2 Lite**. Enforce the R10 hard test cap: **150 calls and $1** (stop and report immediately if latency > 8s or cap approaches).
+5. Re-deploy once and confirm the previously issued `/proof#v2` link still verifies `Unchanged`; run the **R10 §4 OFF vs ON 24-case evaluation** (`r9_02`, `r9_06`, `r9_10`, `r9_17` + 10 new wrong + 10 new right; report wrong-as-`CLEAR`, right-as-`CLEAR`, median/max latency, per-check cost — never edit results or rules) plus **1 deliberate AI failure/timeout check** confirming it never returns `CLEAR`.
+6. Confirm preserved v1 URL (`https://before-you-send.amplify.app/`) remains untouched and loads normally. **STOP and report** before any `production` deploy, `main` merge, v1 replacement, YouTube upload, or Builder Center edit.
 
 ## 4. Documented Operational Limits
 

@@ -55,7 +55,8 @@ When an outbound draft carries a wrong number or secret, latency and silent fall
 
 ## Links & License
 
-- `[PENDING OWNER DEPLOY]` **Official `aws-amplify` Skill Usage Evidence:** Prior to submission, install `aws agent-toolkit add-skill --skill-name aws-amplify` after `aws login`, actively use it for the Amplify Gen 3 preview deployment and verification, and paste sanitized real usage logs here (`docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md`). *(Not yet completed locally; install-only screenshots are insufficient.)*
+- `[PENDING OWNER DEPLOY]` **Official `aws-amplify` Skill Usage Evidence:** Prior to submission, install `aws agent-toolkit add-skill --skill-name aws-amplify` after `aws login`, actively use it for the Amplify Gen 3 preview deployment and verification, and paste sanitized real usage logs here (`docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md`). *(Not yet completed on **this PC only**; live v1 was already deployed using the `aws-amplify` skill in AWS CloudShell, and a fresh v2 skill usage record is still required.)*
+- **Single-Entry & Bedrock Parity Policy:** Official rules allow **1 entry per person** (deadline: `January 15, 2027, 11:59 p.m. PT` / `2027-01-16 16:59 KST`). Do not publish v2 as a separate second entry, and verify preview **Bedrock ON** parity (**Amazon Nova 2 Lite**, matching live v1) before deciding whether to update the v1 entry.
 - Repository (MIT License): https://github.com/dividendforensics/before-you-send-v2
 - Preserved v1 Baseline Tag: `v1.0-aws-baseline` (https://github.com/dividendforensics/before-you-send)
 - Live Amplify Preview URL: `<LIVE_URL>` *(pending owner deploy)*
