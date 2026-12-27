@@ -6,41 +6,53 @@ Check outbound emails, Google Drive sharing permissions & billing cliffs, contes
 
 ## Honest Scope Boundary
 
-**Guards drafts and actions routed through this app (deterministic `$0` engine). Cannot block actions taken directly inside external apps such as Gmail or Google Drive web UI.** No login or OAuth is required to use any workflow.
+**Guards drafts and actions routed through this app (deterministic rules engine; no per-check AI API fee). Cannot block actions taken directly inside external apps such as Gmail or Google Drive web UI.** No login or OAuth is required to use any workflow.
 
 ## Four Integrated Workflows
 
 1. **Pre-Send Email Gate (`lib/guardian/emailGate.ts`)**
-   - Sender domain mismatch (e.g., personal consumer mail vs configured org domain)
+   - Sender domain mismatch (supports RFC 5322 `Name <email@domain>` addresses)
    - External recipient escalation when sensitive/confidential content is present
-   - Secrets, API keys, PEM blocks, Luhn-validated payment cards, phone numbers, and confidential strategy markers (with 1-click auto-redaction)
+   - Detects **common secret and credential formats** (e.g., `sk-`/`sk_live_`, GitHub tokens, Google API keys, AWS `AKIA`/`ASIA` keys, Azure `AccountKey`/`SharedAccessKey`, Slack tokens, JWTs, full-block PEM private keys including `ENCRYPTED PRIVATE KEY`, env/colon/JSON assignments incl. `PW`/`pwd`/`pass`, English/Korean prose passwords like `password is ...` / `비밀번호는 ...`, obfuscated Base64/URL-encoded tokens), Luhn-validated payment cards, phone numbers, Korean RRN (hyphenated & labeled unhyphenated), labeled passport numbers, and confidential strategy markers — with 1-click auto-redaction and masked evidence (masks detected common secret/PII formats across findings, receipts, PNG cards, and `localStorage`). Flags plain lowercase English `:` prose candidates, labeled Korean bank accounts, AWS S3 presigned URL signatures (`X-Amz-Signature=`), OTP/verification codes, and adjacent-line split `sk-` keys as **`REVIEW`** rather than silent `CLEAR`. **Does not guarantee catching every possible secret format** (e.g., multi-chunk splits across 3+ lines).
    - Risky attachment filenames (`.env`, `.pem`, `.key`, `SELF_TEST_PRIVATE`, etc.)
    - Unapproved billing / auto-renew / transfer commitments
    - Quote-Locked numerical & factual contradiction checks reusing **Before You Send v1** (`splitOffline` + `verifyOffline`) when a source excerpt is provided
 2. **Share, Drive Exposure & Billing Gate (`lib/guardian/shareGate.ts`)**
-   - Parses Google Drive permissions/audit JSON (`type: "anyone"`, `anyoneWithLink`, `writer`/`commenter`, folders, sensitive filenames, `allowFileDiscovery`) and outputs exact remediation commands
+   - Parses Google Drive permissions/audit JSON (`items[]` and Drive API v3 `files[]`), blocks public folders/writers and sensitive filenames (incl. `password`, `contract`, `invoice`, `payslip`, `tax`, `비밀번호`, `급여`, `연봉`, `계약`, `견적`, `고객`, `주민`, `통장`), flags **any other non-allowlisted `type=anyone` public Drive file as `REVIEW`** (only files explicitly listed in `allowPublicFilenames` or owner/user-restricted files return `CLEAR`), inspects AWS S3/IAM policies (`Principal: "*"`, `BlockPublicAcls: false`, wildcard `Action: "*"` / `Resource: "*"`), and returns `REVIEW` on unrecognized non-empty inputs
    - Strips `ouid=` query parameters from Drive URLs
-   - Detects secrets/credentials and billing cliff warnings (`overage: true`, whole-month cliffs, separately billed add-ons, inactivity auto-pause, credit expiry before judging end)
+   - Detects common secrets/credentials and billing cliff warnings (`overage: true`, whole-month cliffs, separately billed add-ons, inactivity auto-pause, credit expiry before judging end)
 3. **Submission, Unique-ID & Deadline Gate (`lib/guardian/submissionGate.ts`)**
-   - Duplicate entry detection by **official competition unique ID / URL / slug** (even if the display name differs) and entry count cap
-   - Past deadline, `< 6h`, and `< 24h` freeze warnings
-   - Pre-kickoff code/commit block when rules are `forbidden` OR `unknown`
-   - YouTube angle bracket (`<` / `>`) auto-sanitization, required hashtag presence/start-position check, video duration limit, credit expiry vs judging end, and OSI license check
+   - Duplicate entry detection by **normalized official competition unique ID / URL / slug** (strips `www.` and query strings, handles colons inside project names, flags `REVIEW` when existing submission list is at cap with unrelated IDs)
+   - Past deadline, invalid timestamp (`HOLD`/`REVIEW`), `< 6h`, and `< 24h` freeze warnings
+   - Pre-kickoff code/commit block when rules are `forbidden` OR `unknown` (even after the build window has started)
+   - YouTube angle bracket (`<` / `>`) auto-sanitization, exact token-boundary hashtag presence/start-position check, video duration limit, credit expiry vs judging end, and OSI license check
 4. **AI Answer Fact-Check (`v1` core preserved on Tab 4)**
    - Claim decomposition, exact Quote Lock, deterministic code figure checks, and sendable receipts.
 
 ## Cost & Verification Model
 
-- **Default engine:** `$0.00` deterministic offline TypeScript rules (`POST /api/guardian`). No Bedrock calls, no paid AWS add-ons, and no database are required locally.
-- **Input-hash-bound approval:** Editing any field after a check or approval immediately revokes approval (`ERR_INPUT_MUTATED`) and re-engages `HOLD`.
-- **Optional Bedrock mode (not enabled locally):** Existing `v1` Bedrock integration and `eval/blind2.json` plan are preserved for an explicit future deployment with a budget cap.
+- **Default engine (server in-memory, no external send):** Deterministic TypeScript rules with **no per-check AI API charge** (`POST /api/guardian` evaluates pasted drafts in memory on the server — no database storage, no Bedrock calls, no paid AWS add-ons). Use synthetic or redacted data. *(Amplify hosting costs/limits are separate from the rules engine.)*
+- **R6 safety hardening:** Missing/empty/incomplete Drive permissions, unknown roles, and paginated Drive exports (`nextPageToken`) return `REVIEW` (never silent `CLEAR`). Submission deadlines require explicit timezone and are enforced against the **real server clock** (missing `deadlineIso` → `REVIEW`; backdated client `nowIso` → flagged `SUBMISSION_CLOCK_BACKDATED` and overridden). Server `checkToken` enforces `now >= exp` strictly and fails closed (`HTTP 503 ERR_TOKEN_STORE_SATURATED`) if the in-memory `jti` store fills up without evicting unexpired tokens. AWS `Principal: "*"` Condition checks require strict exact operators (`StringEquals`/`ArnEquals`) with concrete non-wildcard literals, and Security Group checks preserve parent port and `ingress`/`egress` direction. API routes enforce a streaming `128 KiB` body cap (`413`), `Cache-Control: no-store`, and IPv6-safe `clientIp()` (`node:net` `isIP`).
+- **Dedicated Guardian rate limiter (isolated from Bedrock):** `/api/guardian` and `/api/guardian/execute` use `allowGuardian()` (`300` requests / `10m` per IP via `GUARDIAN_RATE_LIMIT_PER_IP`, **no global/total cap**) completely separate from Tab 4's Bedrock `allowAi()` store/quota, returning `Retry-After` on `HTTP 429` with wait time shown in the UI. Verify `clientIp()` after live Amplify/CloudFront deployment to confirm it resolves the viewer IP rather than a shared CloudFront edge address.
+- **Evaluation history (transparent):**
+  - Automated tests (`scripts/verify_v2.mjs`): `tests/claims.test.ts` (17) + `tests/guardian.test.ts` (48) = **65 tests**.
+  - Frozen 100-case synthetic eval (`eval/guardian_eval.json` + `eval/guardian_adversarial.json`, 0 lines edited): `TP=47 TN=49 FP=1 FN=3` (`FPR 2.0%`, `FNR 6.0%`; `adv-r08-hard` adjacent-line split `sk-` returns `REVIEW`).
+  - Internal 20-case post-freeze check (`eval/GUARDIAN_FRESH20_RESULTS.md`): self-authored, **not blind / not independent** (`TP=10 TN=9 FP=1 FN=0`, un-tuned).
+  - External AI-authored 40-case check (run once **before** Round-4 fixes; **not blind** because the author read part of the secret-detection code): `13/20` risky caught, `19/20` benign passed. Post-fix scores are regression checks, **not** an independent or blind evaluation.
+  - External AI-authored 30-case check (run once on Round-4 `0571b5d`; **not blind** because the author read prior secret-detection code): `7/15` risky caught, `12/15` benign passed.
+  - **Documented detection limits (intentional):** multi-line passwords, unlabeled `root / <password>`, standalone `passcode`, driver's license numbers, all-lowercase English prose passwords (e.g., `The password is sunshine`), and split-CIDR security groups opening the entire internet across two halves (e.g., `0.0.0.0/1` + `128.0.0.0/1`).
+- **Input-hash-bound approval + server HMAC execution gate:** Editing any field after a check or approval immediately revokes approval (`ERR_INPUT_MUTATED`). `POST /api/guardian/execute` re-evaluates raw input fresh and verifies a short-lived (`15m` TTL), single-use (`jti`, in-memory per instance) server-issued HMAC `checkToken` (`ERR_INVALID_SERVER_TOKEN` / `ERR_APPROVAL_EXPIRED` / `ERR_TOKEN_REPLAYED`).
+  - **Scope of `checkToken`:** Proves server-side evaluation and blocks post-check tampering, replay (within one instance), or uninspected direct calls. It does **not** prove human browser clicks without user login/OAuth, user identity authentication, or a legal digital signature (an automated script can call `/api/guardian` and pass the returned token with its own approval payload).
+  - **Production env requirement (`GUARDIAN_SERVER_SECRET`):** Set a random 32+ character `GUARDIAN_SERVER_SECRET` in AWS Amplify Console (both `preview` and `production`). Production fails closed with `HTTP 503 ERR_SERVER_SECRET_UNCONFIGURED` if missing or shorter than 32 characters (never commit real secrets). Multi-instance strict single-use replay storage would require Redis/DynamoDB.
+- **Optional Bedrock mode (not enabled locally):** Existing `v1` Bedrock integration and `eval/sets/blind2.json` plan are preserved for an explicit future deployment with a budget cap.
+- **Single-entry update note:** `before-you-send-v2` is an isolated development branch/repo intended to update the single `Before You Send` entry (pending official rules confirmation before submitting/deploying).
 
 ## Local Commands
 
 ```bash
-npm.cmd test                  # v1 + v2 unit, mutation & 1,000-case fuzz tests
+npm test                      # v1 + v2 unit, mutation & 1,000-case fuzz tests
 node scripts/verify_v2.mjs    # Anti-False-Green TAP check (0 fail, 0 skip) + hygiene scan
-npm.cmd run build             # Next.js production build
+npm run build                 # Next.js production build
 node scripts/build_manifest.mjs   # Full .next asset manifest SHA-256 verification
 node scripts/qa_browser.mjs   # Real Chromium desktop/mobile/reload QA
 ```

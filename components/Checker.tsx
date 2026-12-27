@@ -66,7 +66,7 @@ export default function Checker() {
   const topRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    fetch("/api/status")
+    fetch("/api/status", { cache: "no-store" })
       .then((r) => r.json())
       .then((s) =>
         setStatus({
@@ -117,6 +117,7 @@ export default function Checker() {
     try {
       const res = await fetch("/api/claims", {
         method: "POST",
+        cache: "no-store",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ answer }),
       });
@@ -248,7 +249,7 @@ export default function Checker() {
             </div>
           </div>
           {status && !status.ai && (
-            <p className="note">Offline mode: claims are found and compared with built-in rules. Connect Amazon Bedrock for AI checks.</p>
+            <p className="note">Built-in rules mode (no Bedrock call): claims are split and compared on this app&apos;s server using deterministic rules. Connect Amazon Bedrock for AI checks.</p>
           )}
           {status?.aiFailed && (
             <p className="note">The last AI check failed, so checks may fall back to the built-in rules. The app owner should look at the Bedrock setup.</p>
@@ -429,6 +430,7 @@ function ClaimCard({
     try {
       const res = await fetch("/api/verify", {
         method: "POST",
+        cache: "no-store",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ claim: claim.text, context: claim.context, excerpt: sent }),
         signal: ctrl.signal,

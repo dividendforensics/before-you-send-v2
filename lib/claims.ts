@@ -143,7 +143,7 @@ export function blankClaim(text: string, kind: ClaimKind, context = ""): Claim {
 }
 
 const PREDICTION_RE = /\b(will|would|could|might|may|likely|expected to|is set to|plans? to|should)\b/i;
-const ORG_RE = /\b[A-Z][\w&-]*(?:\s+(?:[A-Z][\w&-]*|of|and|&))*\s+(?:Co\.|Inc\.|Ltd\.|Corp\.|LLC|Group|Bank|University|Institute|Agency|Ministry|Company|Foundation)/;
+const ORG_RE = /\b[A-Z][\w&-]*(?:\s+(?:[A-Z][\w&-]*|of|and|&)){0,8}\s+(?:Co\.|Inc\.|Ltd\.|Corp\.|LLC|Group|Bank|University|Institute|Agency|Ministry|Company|Foundation)/;
 const PERSON_RE = /\b(?:CEO|CFO|President|Minister|Dr\.|Professor)?\s*([A-Z][a-z]+\s+[A-Z][a-z]+)\b/;
 const PERSON_PRONOUN_RE = /\b(he|she|his|her)\b/i;
 const THING_PRONOUN_RE = /\b(it|its|they|their|the company|the firm|the group|the business)\b/i;
@@ -224,24 +224,37 @@ export interface Figure {
   unit: string; // "%", a currency sign, or the measure word that follows ("mile", "passenger")
 }
 
-const SCALE: Record<string, number> = { thousand: 1e3, k: 1e3, million: 1e6, m: 1e6, billion: 1e9, bn: 1e9, trillion: 1e12, tn: 1e12 };
-const SKIP_UNIT = new Set(["and", "or", "to", "in", "of", "the", "a", "an", "from", "on", "at", "by", "for", "with", "than", "per", "is", "was", "were", "are"]);
+const SCALE: Record<string, number> = {
+  thousand: 1e3,
+  k: 1e3,
+  million: 1e6,
+  m: 1e6,
+  billion: 1e9,
+  bn: 1e9,
+  trillion: 1e12,
+  tn: 1e12,
+  천: 1e3,
+  만: 1e4,
+  백만: 1e6,
+  천만: 1e7,
+  억: 1e8,
+  조: 1e12,
+};
+const SKIP_UNIT = new Set(["and", "or", "to", "in", "of", "the", "a", "an", "from", "on", "at", "by", "for", "with", "than", "per", "is", "was", "were", "are", "입니다", "원입니다"]);
 
 /** Figures in a text with scale and unit, number words ("twelve", "four thousand") turned into digits. */
-const NAME_NUMBER = new Set<string>();
-const CURRENCY_WORD: Record<string, string> = { pound: "£", dollar: "$", euro: "€", won: "₩", yen: "¥", usd: "$", eur: "€", gbp: "£", krw: "₩", jpy: "¥" };
+const PRODUCT_NOUN_RE = /^(?:line|model|series|version|gen|generation|phase|route|lumen|windows|iphone|galaxy|pixel|ipad|macbook|pixelbook|playstation|xbox|apollo|falcon|gpt|claude|gemini|llama|room|gate|floor|tier|stage|level|chapter|section|article|step|tab|part|class|type|code|build|beta|alpha|rc|v)$/;
+const CURRENCY_WORD: Record<string, string> = { pound: "£", dollar: "$", euro: "€", won: "₩", yen: "¥", usd: "$", eur: "€", gbp: "£", krw: "₩", jpy: "¥", 원: "₩" };
 const CURRENCY_CODE: Record<string, string> = { usd: "$", "us$": "$", eur: "€", gbp: "£", krw: "₩", jpy: "¥" };
 
 export function figuresIn(text: string): Figure[] {
-  // Numbers that follow a capitalised word in the original ("Lumen 8") are names, not figures.
-  NAME_NUMBER.clear();
-  for (const m of text.matchAll(/\b([A-Z][a-zA-Z]+) (\d{1,3})\b(?![.,]\d)(?!\s?(?:%|percent|million|billion|thousand))/g)) if (!CURRENCY_CODE[m[1].toLowerCase()]) NAME_NUMBER.add(`${m[1].toLowerCase()} ${m[2]}`);
   const t = normalize(text)
     // Currency codes before a number ("KRW 1.62 trillion", "USD 40") read as the sign.
     .replace(/(?:^|(?<=[\s(]))(usd|us\$|eur|gbp|krw|jpy)\s?(?=\d)/g, (_m, c) => CURRENCY_CODE[c])
-    // A number that is part of a name ("Lumen 8", "Line 7", "Windows 11") is not a figure.
+    // A number that is part of an explicit product/label name ("Lumen 8", "Line 7", "Windows 11") is not a figure.
+    // Common sentence-initial verbs/prepositions/months ("Over 250", "Spent 500", "January 15") are NOT erased.
     .replace(/\b([a-z][a-z]+) (\d{1,3})\b(?![.,]\d)(?!\s?(?:%|percent|million|billion|thousand))/g, (m, w, n) =>
-      /^(line|model|series|version|gen|generation|phase|route|lumen|windows|iphone|galaxy|pixel)$/.test(w) || NAME_NUMBER.has(`${w} ${n}`) ? `${w} #` : m,
+      PRODUCT_NOUN_RE.test(w) ? `${w} #` : m,
     )
     // "22 cents" is $0.22; a range "£150-160 million" is £150 million to £160 million.
     .replace(/\b(\d{1,2}) cents?\b/g, (_m, n) => `$0.${n.padStart(2, "0")}`)
@@ -259,7 +272,7 @@ export function figuresIn(text: string): Figure[] {
     .replace(QUARTER_RE, (_m, w) => `${QUARTERS[w]} quarter`)
     .replace(NUMBER_WORD_RE, (w) => String(NUMBER_WORDS[w]))
     .replace(/\b(\d+) hundred\b/g, (_m, n) => String(Number(n) * 100));
-  const re = /([$€£¥₩])?\s?(\d[\d,]*(?:\.\d+)?)(?:\s?(%|percent|per cent))?(?:\s?(thousand|million|billion|trillion|bn|tn|k|m)\b)?(?:\s?([a-z]+))?/g;
+  const re = /([$€£¥₩])?\s?(\d[\d,]*(?:\.\d+)?)(?:\s?(%|percent|per cent))?(?:\s?(천만|백만|thousand|million|billion|trillion|bn|tn|k|m|조|억|만|천)(?![a-z]))?(?:\s?([a-z]+|원|명|개))?/g;
   const out: Figure[] = [];
   for (const m of t.matchAll(re)) {
     const n = Number(m[2].replace(/,/g, ""));
@@ -402,7 +415,11 @@ export function suggestFix(claim: string, passage: string, years = false): strin
     const unit = unitAfter(claim, n);
     const swap = passageNums.find((p) => unitAfter(passage, p) === unit);
     if (!swap) continue;
-    const pattern = new RegExp(`(^|[^\\d.,])${n.replace(/[.]/g, "\\.")}(?![\\d])`);
+    const numWithCommas = n.replace(/[.]/g, "\\.").replace(/^(\d+)(\.\d+)?$/, (_m, intPart: string, frac?: string) => {
+      const grouped = intPart.length > 3 ? `${intPart}|${intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}` : intPart;
+      return `(?:${grouped})${frac ?? ""}`;
+    });
+    const pattern = new RegExp(`(^|[^\\d.,])${numWithCommas}(?![\\d.,])`);
     if (pattern.test(fixed)) {
       fixed = fixed.replace(pattern, (_m, pre) => `${pre}${swap}`);
       changed = true;

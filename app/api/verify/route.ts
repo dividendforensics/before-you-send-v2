@@ -18,15 +18,15 @@ export async function POST(req: Request) {
     context = String(body?.context ?? "").slice(0, 200);
     excerpt = String(body?.excerpt ?? "").slice(0, LIMITS.excerptChars);
   } catch {
-    return Response.json({ error: "Send JSON with `claim` and `excerpt`." }, { status: 400 });
+    return Response.json({ error: "Send JSON with `claim` and `excerpt`." }, { status: 400, headers: { "Cache-Control": "no-store" } });
   }
   if (!claim.trim() || excerpt.trim().length < 20) {
-    return Response.json({ error: "Paste the part of the source that should back this claim." }, { status: 400 });
+    return Response.json({ error: "Paste the part of the source that should back this claim." }, { status: 400, headers: { "Cache-Control": "no-store" } });
   }
   // Only a well-formed request counts toward the limits. Over a limit, Bedrock is skipped and the
   // built-in rules answer (free), so the app never stops working.
   const allowance = allowAi(clientIp(req));
   const result = await verifyClaim(claim, context, excerpt, allowance);
   logCalls(result.mode, result.calls ?? { judge: 0, fixRecheck: 0, guardrail: 0 }, result.limited ?? "", started);
-  return Response.json(result);
+  return Response.json(result, { headers: { "Cache-Control": "no-store" } });
 }

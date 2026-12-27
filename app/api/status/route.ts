@@ -16,14 +16,17 @@ export function GET() {
         .digest("hex")
         .slice(0, 12)
     : "";
-  return Response.json({
-    ai: aiConfigured(),
-    grounding: groundingConfigured(),
-    last,
-    setup: {
-      model: process.env.BEDROCK_MODEL_ID ?? process.env.AI_MODEL_ID ?? "",
-      guardrail,
-      build: process.env.APP_BUILD ?? "",
+  return Response.json(
+    {
+      ai: aiConfigured(),
+      grounding: groundingConfigured(),
+      last,
+      setup: {
+        model: process.env.BEDROCK_MODEL_ID ?? process.env.AI_MODEL_ID ?? "",
+        guardrail,
+        build: process.env.APP_BUILD ?? "",
+      },
     },
-  });
+    { headers: { "Cache-Control": "no-store" } },
+  );
 }

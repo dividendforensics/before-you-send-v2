@@ -5,24 +5,26 @@ export default function Home() {
     <main>
       <header className="hero">
         <p className="eyebrow">Before You Send 2.0 · Personal AI Safety Brake</p>
-        <h1>Verify before your AI assistant sends, shares, or submits.</h1>
+        <h1>Review before action — not after the mistake.</h1>
         <p className="lede">
-          Check outbound emails, Google Drive &amp; AWS S3/IAM sharing policies, billing cliffs, contest unique IDs and
-          deadlines, and AI factual claims against original evidence — then approve with a SHA-256 audit receipt.
+          For AI-assisted solo builders preparing an email, sharing a file, or submitting a project. Catch
+          contradicted figures, common secret leaks, unverified Drive permissions, and deadline mistakes before you
+          send, share, or submit — backed by a SHA-256 receipt and server-issued HMAC check token.
         </p>
         <div className="trust-strip" aria-label="Architecture summary">
-          <span className="trust-pill">Engine: $0 Deterministic</span>
-          <span className="trust-pill">Binding: SHA-256 Input Lock</span>
-          <span className="trust-pill">Server Gate: /api/guardian/execute</span>
-          <span className="trust-pill">Eval: 100-Case FP/FN Suite</span>
+          <span className="trust-pill">Rules Engine: No per-check AI fee</span>
+          <span className="trust-pill">Masked Receipts (Common Formats)</span>
+          <span className="trust-pill">Server Gate: HMAC + SHA-256</span>
+          <span className="trust-pill">Synthetic Self-Checks: 100 + 20 Cases</span>
           <span className="trust-pill">Zero Login Required</span>
         </div>
       </header>
       <GuardianWorkspace />
       <footer className="foot">
         <p>
-          Deterministic $0 safety checks run locally by default. Optional Amazon Bedrock AI fact-checking from v1
-          stays preserved on the fourth tab when configured. Nothing you paste is stored on a server.
+          Checks run on this app&apos;s server in memory (no database storage, no external send, zero login, no
+          per-check AI API charge for rules). Use synthetic or redacted data. Optional Amazon Bedrock AI
+          fact-checking from v1 stays preserved on the fourth tab when configured.
         </p>
       </footer>
     </main>

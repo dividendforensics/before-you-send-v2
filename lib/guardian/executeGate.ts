@@ -2,11 +2,13 @@
 // Always re-evaluates raw payload fresh (never trusts client-supplied report or gateDecision),
 // verifies approval integrity and exact inputSha256 binding, and invokes the side-effect sink ONLY when verified.
 
-import { verifyApproval } from "./approval.ts";
+import { verifyApproval, type VerifyApprovalOptions } from "./approval.ts";
+import { parseStrictIsoTimestamp } from "./time.ts";
 import { evaluateEmailGate } from "./emailGate.ts";
 import { evaluateShareGate } from "./shareGate.ts";
 import { evaluateSubmissionGate } from "./submissionGate.ts";
 import type {
+  ApprovalErrorCode,
   ApprovalRecord,
   EmailGateInput,
   ExecutionResult,
@@ -22,7 +24,7 @@ export type GuardedRequest =
   | { workflow: "submission"; payload: SubmissionGateInput };
 
 export interface ExecuteOutcome {
-  httpStatus: 200 | 403 | 409;
+  httpStatus: 200 | 403 | 409 | 503;
   result: ExecutionResult;
   report: GuardianReport;
 }
@@ -33,18 +35,39 @@ export function evaluateFresh(req: GuardedRequest, nowIso?: string): GuardianRep
   return evaluateSubmissionGate(req.payload, nowIso);
 }
 
+export interface ExecuteWithGuardOptions {
+  enforceExpiry?: boolean;
+  nowMs?: number;
+  maxAgeMs?: number;
+  verifyToken?: (report: GuardianReport) => { ok: true } | { ok: false; code: ApprovalErrorCode; message: string };
+}
+
 /**
- * Executes `sink` ONLY if the freshly evaluated report passes strict approval integrity
- * and exact inputSha256 binding. Any tamper, mismatch, or missing acknowledgement aborts BEFORE `sink`.
+ * Executes `sink` ONLY if the freshly evaluated report passes strict approval integrity,
+ * exact inputSha256 binding, optional timestamp expiry, and optional server HMAC token check.
+ * Any tamper, mismatch, expiry, missing token, or missing acknowledgement aborts BEFORE `sink`.
  */
 export function executeWithGuard(
   req: GuardedRequest,
   approval: ApprovalRecord,
   sink: (report: GuardianReport, approved: ApprovalRecord) => string,
   nowIso?: string,
+  options?: ExecuteWithGuardOptions,
 ): ExecuteOutcome {
-  const freshReport = evaluateFresh(req, nowIso);
-  const check = verifyApproval(freshReport, approval);
+  const trimmedNow = nowIso?.trim() ?? "";
+  const parsedNow = trimmedNow ? parseStrictIsoTimestamp(trimmedNow) : { ok: false as const, reason: "empty" as const };
+  const effectiveNowIso = parsedNow.ok ? trimmedNow : new Date().toISOString();
+  const effectiveNowMs =
+    typeof options?.nowMs === "number" && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : parsedNow.ok
+        ? parsedNow.ms
+        : Date.now();
+  const freshReport = evaluateFresh(req, effectiveNowIso);
+  const verifyOpts: VerifyApprovalOptions | undefined = options?.enforceExpiry
+    ? { enforceExpiry: true, nowMs: effectiveNowMs, maxAgeMs: options.maxAgeMs }
+    : undefined;
+  const check = verifyApproval(freshReport, approval, verifyOpts);
   const executionMode = "dry-run-local (no external SMTP/Drive/portal call)" as const;
 
   if (!check.ok) {
@@ -65,6 +88,32 @@ export function executeWithGuard(
     };
   }
 
+  if (options?.verifyToken) {
+    const tokRes = options.verifyToken(freshReport);
+    if (!tokRes.ok) {
+      const httpStatus: 403 | 409 | 503 =
+        tokRes.code === "ERR_INPUT_MUTATED"
+          ? 409
+          : tokRes.code === "ERR_TOKEN_STORE_SATURATED"
+            ? 503
+            : 403;
+      return {
+        httpStatus,
+        report: freshReport,
+        result: {
+          ok: false,
+          executed: false,
+          executionMode,
+          workflow: req.workflow as GuardianWorkflow,
+          code: tokRes.code,
+          message: tokRes.message,
+          expectedInputSha256: approval.reportInputSha256,
+          actualInputSha256: freshReport.inputSha256,
+        },
+      };
+    }
+  }
+
   const actionSummary = sink(freshReport, check.record);
   return {
     httpStatus: 200,
@@ -78,7 +127,7 @@ export function executeWithGuard(
       expectedInputSha256: approval.reportInputSha256,
       actualInputSha256: freshReport.inputSha256,
       receiptSha256: check.receiptSha256,
-      executedAt: nowIso ?? new Date().toISOString(),
+      executedAt: effectiveNowIso,
       actionSummary,
     },
   };

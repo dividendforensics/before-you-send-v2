@@ -1,6 +1,8 @@
 // Input-hash-bound approval verification, receipt generation, and defensive persistence parser.
 
 import { canonicalStringify, sha256Hex } from "./sha256.ts";
+import { detectSensitiveItems, redactSensitiveText } from "./secrets.ts";
+import { parseStrictIsoTimestamp } from "./time.ts";
 import type {
   ApprovalErrorCode,
   ApprovalRecord,
@@ -38,6 +40,7 @@ function buildReceiptText(report: GuardianReport, record: ApprovalRecord): strin
     `Workflow: ${report.workflow.toUpperCase()} | Gate: ${report.gateDecision} | Engine: ${report.engineMode}`,
     `Input SHA-256: ${record.reportInputSha256}`,
     `Receipt SHA-256: ${record.receiptSha256}`,
+    `Checked At: ${report.checkedAt}`,
     `Approved At: ${record.approvedAt}`,
     `Auto-Fix Applied: ${record.appliedAutoFix ? "yes" : "no"}`,
     `Findings: ${report.findings.length} (${report.findings.filter((f) => f.severity === "block").length} block, ${report.findings.filter((f) => f.severity === "warn").length} warn)`,
@@ -56,24 +59,72 @@ function buildReceiptText(report: GuardianReport, record: ApprovalRecord): strin
   return lines.join("\n");
 }
 
-/** Creates an approval record bound strictly to the current report's inputSha256. */
+/** Creates an approval record bound strictly to the current report's inputSha256 (reviewerNote redacted before hashing). */
 export function createApproval(report: GuardianReport, options: ApprovalOptions): ApprovalRecord {
   const approvedAt = options.approvedAt ?? new Date().toISOString();
+  const safeNote = redactSensitiveText(options.reviewerNote.slice(0, 500)).redacted.slice(0, 500);
   const base = {
     workflow: report.workflow,
+    gateDecision: report.gateDecision,
     reportInputSha256: report.inputSha256,
     approvedAt,
     acknowledgedFindingIds: [...new Set(options.acknowledgedFindingIds)].sort(),
     appliedAutoFix: Boolean(options.appliedAutoFix),
-    reviewerNote: options.reviewerNote.slice(0, 500),
+    reviewerNote: safeNote,
     scopeBoundaryAck: Boolean(options.scopeBoundaryAck),
   };
   const receiptSha256 = sha256Hex(canonicalStringify(base));
   return { ...base, receiptSha256 };
 }
 
-/** Verifies approval integrity and binding against a freshly evaluated report; rejects any mutation or forgery. */
-export function verifyApproval(report: GuardianReport, approval: ApprovalRecord): VerifyApprovalResult {
+export interface VerifyApprovalOptions {
+  enforceExpiry?: boolean;
+  nowMs?: number;
+  maxAgeMs?: number;
+}
+
+const DEFAULT_APPROVAL_MAX_AGE_MS = 15 * 60 * 1000;
+const MAX_APPROVAL_FUTURE_SKEW_MS = 2 * 60 * 1000;
+
+/** Verifies approval integrity, canonicalization, strict date, expiry, and exact block-ID set against a freshly evaluated report. */
+export function verifyApproval(
+  report: GuardianReport,
+  approval: ApprovalRecord,
+  options?: VerifyApprovalOptions,
+): VerifyApprovalResult {
+  if (
+    !approval ||
+    typeof approval !== "object" ||
+    !Array.isArray(approval.acknowledgedFindingIds) ||
+    !approval.acknowledgedFindingIds.every((id) => typeof id === "string") ||
+    typeof approval.reviewerNote !== "string"
+  ) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: "Approval record structure is invalid.",
+    };
+  }
+
+  if (approval.reviewerNote.length > 500) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: "Approval reviewerNote exceeds maximum allowed length (500 characters).",
+    };
+  }
+
+  const noteHits = detectSensitiveItems(approval.reviewerNote).filter(
+    (h) => h.kind === "secret" || h.kind === "pii",
+  );
+  if (noteHits.length > 0) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: "Approval reviewerNote contains raw secret or PII content; remove/redact before approving.",
+    };
+  }
+
   if (approval.workflow !== report.workflow) {
     return {
       ok: false,
@@ -90,13 +141,44 @@ export function verifyApproval(report: GuardianReport, approval: ApprovalRecord)
     };
   }
 
+  const approvedParsed = parseStrictIsoTimestamp(approval.approvedAt);
+  if (!approvedParsed.ok) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: `Approval record approvedAt timestamp is invalid (${approvedParsed.reason}).`,
+    };
+  }
+  const approvedMs = approvedParsed.ms;
+
+  const canonicalAckIds = [...new Set(approval.acknowledgedFindingIds)].sort();
+  if (
+    approval.acknowledgedFindingIds.length !== canonicalAckIds.length ||
+    approval.acknowledgedFindingIds.some((id, idx) => id !== canonicalAckIds[idx])
+  ) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: "Approval acknowledgedFindingIds must be sorted and deduplicated.",
+    };
+  }
+
+  if (approval.gateDecision !== "HOLD" && approval.gateDecision !== "REVIEW" && approval.gateDecision !== "CLEAR") {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: "Approval record is missing a valid gateDecision.",
+    };
+  }
+
   const expectedBase = {
     workflow: approval.workflow,
+    gateDecision: approval.gateDecision,
     reportInputSha256: approval.reportInputSha256,
     approvedAt: approval.approvedAt,
-    acknowledgedFindingIds: [...new Set(approval.acknowledgedFindingIds)].sort(),
+    acknowledgedFindingIds: canonicalAckIds,
     appliedAutoFix: Boolean(approval.appliedAutoFix),
-    reviewerNote: approval.reviewerNote.slice(0, 500),
+    reviewerNote: approval.reviewerNote,
     scopeBoundaryAck: Boolean(approval.scopeBoundaryAck),
   };
   const recomputedReceiptSha = sha256Hex(canonicalStringify(expectedBase));
@@ -106,6 +188,24 @@ export function verifyApproval(report: GuardianReport, approval: ApprovalRecord)
       code: "ERR_APPROVAL_TAMPERED",
       message: "Approval record integrity check failed (receiptSha256 mismatch).",
     };
+  }
+
+  if (options?.enforceExpiry) {
+    const nowMs = options.nowMs ?? Date.now();
+    const maxAgeMs = options.maxAgeMs ?? DEFAULT_APPROVAL_MAX_AGE_MS;
+    if (
+      !Number.isFinite(nowMs) ||
+      !Number.isFinite(maxAgeMs) ||
+      maxAgeMs <= 0 ||
+      nowMs - approvedMs > maxAgeMs ||
+      approvedMs - nowMs > MAX_APPROVAL_FUTURE_SKEW_MS
+    ) {
+      return {
+        ok: false,
+        code: "ERR_APPROVAL_EXPIRED",
+        message: "Approval timestamp expired or is outside the allowed clock skew (15-minute window). Re-approve and try again.",
+      };
+    }
   }
 
   if (!approval.scopeBoundaryAck) {
@@ -125,7 +225,8 @@ export function verifyApproval(report: GuardianReport, approval: ApprovalRecord)
   }
 
   const blockIds = report.findings.filter((f) => f.severity === "block").map((f) => f.id);
-  const ackSet = new Set(approval.acknowledgedFindingIds);
+  const blockSet = new Set(blockIds);
+  const ackSet = new Set(canonicalAckIds);
   const missingBlocks = blockIds.filter((id) => !ackSet.has(id));
   if (missingBlocks.length > 0) {
     return {
@@ -134,8 +235,25 @@ export function verifyApproval(report: GuardianReport, approval: ApprovalRecord)
       message: `Unacknowledged blocking finding(s): ${missingBlocks.join(", ")}`,
     };
   }
+  const extraIds = canonicalAckIds.filter((id) => !blockSet.has(id));
+  if (extraIds.length > 0) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: `Unexpected/unmatched acknowledgement ID(s): ${extraIds.join(", ")}`,
+    };
+  }
 
-  const receiptText = buildReceiptText(report, approval);
+  if (approval.gateDecision !== report.gateDecision) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: `Gate decision changed since approval (${approval.gateDecision} → ${report.gateDecision}). Re-run check and re-approve.`,
+    };
+  }
+
+  const canonicalRecord: ApprovalRecord = { ...expectedBase, receiptSha256: recomputedReceiptSha };
+  const receiptText = buildReceiptText(report, canonicalRecord);
   const receiptJson = JSON.stringify(
     {
       schemaVersion: "v1",
@@ -149,7 +267,7 @@ export function verifyApproval(report: GuardianReport, approval: ApprovalRecord)
         uninspectedNotice: report.uninspectedNotice,
         scopeNotice: report.scopeNotice,
       },
-      approval,
+      approval: canonicalRecord,
     },
     null,
     2,
@@ -157,10 +275,10 @@ export function verifyApproval(report: GuardianReport, approval: ApprovalRecord)
 
   return {
     ok: true,
-    record: approval,
+    record: canonicalRecord,
     receiptText,
     receiptJson,
-    receiptSha256: approval.receiptSha256,
+    receiptSha256: recomputedReceiptSha,
   };
 }
 

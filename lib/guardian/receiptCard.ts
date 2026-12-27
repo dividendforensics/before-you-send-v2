@@ -1,20 +1,44 @@
-// High-DPI browser Canvas PNG renderer for Before You Send 2.0 Pre-Action Audit Receipts.
+// 2x HiDPI browser Canvas PNG renderer for Before You Send 2.0 Pre-Action Audit Receipts.
 // Safe to import in SSR (returns "" when document is unavailable).
 
+import { redactSensitiveText } from "./secrets.ts";
 import type { ApprovalRecord, GuardianReport } from "./types.ts";
 
-function truncate(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+function sanitizeLine(raw: string): string {
+  return redactSensitiveText(String(raw).replace(/[\r\n\t]+/g, " ")).redacted;
 }
 
-/** Renders a crisp 1200x640 PNG data URL summarizing an approved audit receipt. */
+function truncateToWidth(ctx: CanvasRenderingContext2D, text: string, maxWidthPx: number): string {
+  const safe = sanitizeLine(text);
+  if (typeof ctx.measureText !== "function") {
+    const approxMax = Math.max(20, Math.floor(maxWidthPx / 10));
+    return safe.length > approxMax ? `${safe.slice(0, approxMax - 1)}…` : safe;
+  }
+  if (ctx.measureText(safe).width <= maxWidthPx) return safe;
+  let lo = 0;
+  let hi = safe.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (ctx.measureText(`${safe.slice(0, mid)}…`).width <= maxWidthPx) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo <= 1 ? "…" : `${safe.slice(0, lo)}…`;
+}
+
+/** Renders a crisp 2x HiDPI (1200x670 logical) PNG data URL summarizing an approved audit receipt (no raw secret evidence). */
 export function renderGuardianReceiptPng(report: GuardianReport, record: ApprovalRecord): string {
   if (typeof document === "undefined") return "";
+  const logicalW = 1200;
+  const logicalH = 670;
+  const scale = 2;
   const canvas = document.createElement("canvas");
-  canvas.width = 1200;
-  canvas.height = 670;
+  canvas.width = logicalW * scale;
+  canvas.height = logicalH * scale;
   const ctx = canvas.getContext("2d");
   if (!ctx) return "";
+  if (typeof ctx.scale === "function") {
+    ctx.scale(scale, scale);
+  }
 
   const accent =
     report.gateDecision === "HOLD"
@@ -25,7 +49,7 @@ export function renderGuardianReceiptPng(report: GuardianReport, record: Approva
 
   // Background
   ctx.fillStyle = "#0f172a";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillRect(0, 0, logicalW, logicalH);
 
   // Subtle card surface
   ctx.fillStyle = "#111c33";
@@ -63,15 +87,32 @@ export function renderGuardianReceiptPng(report: GuardianReport, record: Approva
         : "Submission Unique-ID & Deadline Gate";
   ctx.fillText(wfLabel, 84, 162);
 
-  // Metadata strip
+  // Metadata strip (explicitly marks HOLD overrides so exported cards cannot look like clean passes)
   const blocks = report.findings.filter((f) => f.severity === "block").length;
   const warns = report.findings.filter((f) => f.severity === "warn").length;
+  const overrideSuffix =
+    report.gateDecision === "HOLD" && record.acknowledgedFindingIds.length > 0
+      ? ` · OVERRIDE: ${record.acknowledgedFindingIds.length} BLOCK(S) ACKED`
+      : "";
+
   ctx.fillStyle = "#cbd5e1";
   ctx.font = "18px ui-monospace, SFMono-Regular, Menlo, monospace";
   ctx.fillText(`INPUT SHA-256 : ${record.reportInputSha256.slice(0, 32)}…`, 84, 214);
   ctx.fillText(`RECEIPT SHA256: ${record.receiptSha256.slice(0, 32)}…`, 84, 244);
-  ctx.fillText(`FINDINGS      : ${report.findings.length} total (${blocks} block, ${warns} warn) · Auto-fix: ${record.appliedAutoFix ? "yes" : "no"}`, 84, 274);
-  ctx.fillText(`ENGINE        : ${report.engineMode} · Approved: ${record.approvedAt}`, 84, 304);
+  ctx.fillText(
+    truncateToWidth(
+      ctx,
+      `FINDINGS      : ${report.findings.length} total (${blocks} block, ${warns} warn) · Auto-fix: ${record.appliedAutoFix ? "yes" : "no"}${overrideSuffix}`,
+      1030,
+    ),
+    84,
+    274,
+  );
+  ctx.fillText(
+    truncateToWidth(ctx, `ENGINE        : ${report.engineMode} · Approved: ${record.approvedAt}`, 1030),
+    84,
+    304,
+  );
 
   // Divider
   ctx.strokeStyle = "#334155";
@@ -89,7 +130,7 @@ export function renderGuardianReceiptPng(report: GuardianReport, record: Approva
   if (visible.length === 0) {
     ctx.fillStyle = "#86efac";
     ctx.font = "20px system-ui, -apple-system, Segoe UI, sans-serif";
-    ctx.fillText("No blocking or warning rules fired for this snapshot.", 84, 408);
+    ctx.fillText("No blocking or warning rules fired for supplied data (common formats only; not guaranteed safe).", 84, 408);
   } else {
     visible.forEach((f, i) => {
       const y = 400 + i * 32;
@@ -98,7 +139,8 @@ export function renderGuardianReceiptPng(report: GuardianReport, record: Approva
       ctx.fillText(`[${f.severity.toUpperCase()}]`, 84, y);
       ctx.fillStyle = "#e2e8f0";
       ctx.font = "17px system-ui, -apple-system, Segoe UI, sans-serif";
-      ctx.fillText(truncate(`${f.title} (${f.ruleId})`, 88), 164, y);
+      const line = truncateToWidth(ctx, `${f.title} (${f.ruleId})`, 948);
+      ctx.fillText(line, 164, y, 948);
     });
     if (report.findings.length > 5) {
       ctx.fillStyle = "#94a3b8";
@@ -108,9 +150,10 @@ export function renderGuardianReceiptPng(report: GuardianReport, record: Approva
   }
 
   // Scope boundary footer
-  ctx.fillStyle = "#64748b";
+  ctx.fillStyle = "#94a3b8";
   ctx.font = "14px system-ui, -apple-system, Segoe UI, sans-serif";
-  ctx.fillText(truncate(`Scope: ${report.scopeNotice}`, 128), 84, 602);
+  const footer = truncateToWidth(ctx, `Scope: ${report.scopeNotice}`, 1030);
+  ctx.fillText(footer, 84, 602, 1030);
 
   return canvas.toDataURL("image/png");
 }

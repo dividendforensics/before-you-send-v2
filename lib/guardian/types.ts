@@ -27,7 +27,8 @@ export interface GuardianReport {
   uninspectedNotice: string[];
   checkedAt: string;
   inputSha256: string;
-  engineMode: "deterministic-offline ($0)";
+  checkToken?: string;
+  engineMode: "server-in-memory-rules (no AI API fee)";
   scopeNotice: string;
 }
 
@@ -36,7 +37,12 @@ export type ApprovalErrorCode =
   | "ERR_UNACKNOWLEDGED_BLOCK"
   | "ERR_SCOPE_ACK_REQUIRED"
   | "ERR_APPROVAL_TAMPERED"
-  | "ERR_WORKFLOW_MISMATCH";
+  | "ERR_WORKFLOW_MISMATCH"
+  | "ERR_INVALID_SERVER_TOKEN"
+  | "ERR_APPROVAL_EXPIRED"
+  | "ERR_SERVER_SECRET_UNCONFIGURED"
+  | "ERR_TOKEN_REPLAYED"
+  | "ERR_TOKEN_STORE_SATURATED";
 
 export interface ExecutionResult {
   ok: boolean;
@@ -54,6 +60,7 @@ export interface ExecutionResult {
 
 export interface ApprovalRecord {
   workflow: GuardianWorkflow;
+  gateDecision: GateDecision;
   reportInputSha256: string;
   approvedAt: string;
   acknowledgedFindingIds: string[];
@@ -126,4 +133,4 @@ export interface PersistedGuardianState {
 }
 
 export const SCOPE_BOUNDARY_NOTICE =
-  "Guards drafts and actions routed through this app (deterministic $0 engine). Cannot block actions taken directly inside external apps such as Gmail or Google Drive web UI.";
+  "Guards drafts and actions routed through this app (deterministic rules engine; no per-check AI API fee). Cannot block actions taken directly inside external apps such as Gmail or Google Drive web UI.";
