@@ -274,14 +274,15 @@ select { min-height: 46px; }
   .result-head-bar { padding: 6px 0 4px; gap: 4px; }
   .result-head-bar .row.gap.wrap { gap: 5px; }
   .back-btn { padding: 4px 10px; font-size: 12.5px; min-height: 44px; }
-  .draft-compare-box { padding: 8px 11px; margin-bottom: 6px; font-size: 13px; line-height: 1.4; }
-  .inline-source-mobile { margin: 0 0 6px; padding: 6px 10px; font-size: 12.5px; line-height: 1.35; }
-  .ready-card { padding: 10px 12px; margin-top: 2px; }
-  .ready-card h3 { font-size: 15.5px; margin-bottom: 3px; }
-  .ready-card p { font-size: 12.5px; margin-bottom: 6px; line-height: 1.35; }
-  .not-checked-box { padding: 7px 10px; margin: 0 0 8px; }
-  .not-checked-title, .not-checked-items { font-size: 12px; line-height: 1.35; }
-  .ready-cta { min-height: 44px; padding: 9px 16px; font-size: 14.5px; }
+  .draft-compare-box { padding: 7px 10px; margin-bottom: 5px; font-size: 12.5px; line-height: 1.35; }
+  .inline-source-mobile { margin: 0 0 5px; padding: 5px 9px; font-size: 12px; line-height: 1.3; }
+  .ready-card { padding: 9px 11px; margin-top: 2px; }
+  .ready-badge { font-size: 12.5px; padding: 3px 10px; margin-bottom: 5px; }
+  .ready-card h3 { font-size: 15px; margin-bottom: 2px; }
+  .ready-card p { font-size: 12px; margin-bottom: 5px; line-height: 1.32; }
+  .not-checked-box { padding: 6px 9px; margin: 0 0 6px; }
+  .not-checked-title, .not-checked-items { font-size: 11.5px; line-height: 1.3; }
+  .ready-cta { min-height: 44px; padding: 8px 14px; font-size: 14px; }
   .meta-row-3, .two-col, .three-col, .also-grid, .side-by-side { grid-template-columns: 1fr; }
   .hero-a { padding: 14px 0 10px; text-align: left; }
   .hero-a .lede { margin: 0 0 12px; font-size: 15px; }

@@ -142,3 +142,19 @@
   - Bedrock total Dec 27 (R10 + R11 + R12 combined): **`575`** invocations, **`1,036,202`** input tokens, **`54,810`** output tokens (estimated **`~$0.45–$0.49`**).
   - Build wall time across all 5 preview deploys: `19s + 11s + 15s + 10s + 12s = 67s` (well below monthly `5 vCPU-hours` pool; prior Dec 27 `ComputeCpuTime` before Deploy #4/#5 read `7,699 ms` / `106` invocations; latest `Period=86400` query right after Deploy #5 returned empty pending metric flush).
   - Remaining account credits (`freetier`): **`$137.39 USD`** (`PAID`, `ACTIVE`).
+
+## 7. R13 Display-Only `Not checked` Update (`d6680de`) & Deploy #6 (`ka8f2ddwxw`)
+
+- **Frozen judging logic:** Zero verdict/rule changes (`100`-case eval identical: `TP=47 TN=49 FP=1 FN=3 HOLD=48 REVIEW=22 CLEAR=30`, `FPR 2.0%`, `FNR 6.0%`; `75/75` unit tests pass, hygiene `0` issues).
+- **UI/API display addition:** Added redacted `notChecked` list (non-greeting skipped body sentences + unchecked subject line) when a source (`>= 20` chars) is pasted; renders `Checked X of Y. Z not checked against your source.`, uncollapsed `Not checked: please read these yourself` box above buttons in the green card, `No issues in checked statements`, and gray dashed underline in draft preview.
+- **Deploy #6 (`ka8f2ddwxw`, `ap-southeast-2`, Bedrock ON, `120/300` caps kept):** `Built in 14s`, `Deployed in 8.2s`, `24s` total, HTTP `200` after `1s`.
+- **Live verification (`<= 30` Bedrock cap):**
+  - R13 repro (`Subject: Launch is on Tuesday`, `Revenue grew 14%... Please send the signed forms to Maria. Looking forward to the launch on Tuesday.` vs Thursday/Daniel):
+    - Desktop `1440x900`: `ready=true`, `Rules + Amazon Bedrock`, `Checked 1 of 4. 3 not checked against your source.`, 3 exact items above buttons (`ncBottom=583 <= btnTop=595`), 2 gray dashed-underlined body sentences, `overflow=false`, `consoleErrors=0`, `pageErrors=0`.
+    - Mobile `390x844`: `ready=true`, 3 exact items above buttons (`ncBottom=720 <= btnTop=728`, `btnBottom=772/844`), 2 gray dashed-underlined body sentences, `overflow=false`, `consoleErrors=0`, `pageErrors=0`.
+  - Live 3-click hero flow: `PASS` (`presetNcCount=1`, `Checked 1 of 2. 1 not checked against your source.`, `consoleErrors=0`, `pageErrors=0`).
+  - Deploy #1 `/proof#v2` link opened against Deploy #6: **`Unchanged`**.
+  - Preserved v1 liveness: `https://before-you-send.amplify.app/` HTTP `200` (`7,993` bytes).
+  - Runtime logs: startup lines only; 0 email bodies, 0 secrets, 0 personal data.
+- **CloudWatch Bedrock R13 window (`10:45Z` onward):** **`8`** invocations, **`14,453`** input / **`670`** output tokens (estimated **`~$0.006`**; well under `30`-call cap).
+- **Mobile CSS CI fix:** Tightened `@media (max-width: 720px)` padding slightly in `app/globals.css` after Ubuntu CI `browser-qa` reported `Mobile 07 Ready CTA outside 844px fold: bottom=847/844` (`3px` Linux font delta on `d6680de`). No logic or verdict changed.
