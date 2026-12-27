@@ -13,10 +13,11 @@ import {
 } from "node:crypto";
 import {
   computeProofTextHash,
+  computeProofTextHashV2,
   encodeProofFragment,
   parseProofFragment,
   utf8ToBase64Url,
-  type ProofPayloadV1,
+  type AnyProofPayload,
   type ProofVerifyResult,
 } from "./proof.ts";
 
@@ -118,7 +119,7 @@ export function mintProofSalt(): string {
 }
 
 export function signProofWithKey(
-  payload: ProofPayloadV1,
+  payload: AnyProofPayload,
   explicitPrivateKey?: KeyObject,
 ): { fragment: string; payloadB64: string; sigB64Url: string; kid: string } {
   let priv = explicitPrivateKey ?? null;
@@ -133,7 +134,7 @@ export function signProofWithKey(
     priv = st.privateKey;
     kid = st.activeKid;
   }
-  const finalPayload: ProofPayloadV1 = { ...payload, kid };
+  const finalPayload: AnyProofPayload = { ...payload, kid };
   const payloadB64 = utf8ToBase64Url(JSON.stringify(finalPayload));
   const sigBuf = sign(null, Buffer.from(payloadB64, "utf8"), priv);
   const sigB64Url = sigBuf.toString("base64url");
@@ -174,17 +175,25 @@ export function verifyProofNode(
   if (!sigOk) {
     return { status: "invalid", reason: "Ed25519 signature does not match this proof payload." };
   }
-  const expectedHash = computeProofTextHash(parsed.payload.salt, subject, body);
+  const expectedHash =
+    parsed.version === 2
+      ? computeProofTextHashV2(parsed.payload.salt, subject, body)
+      : computeProofTextHash(parsed.payload.salt, subject, body);
   if (expectedHash !== parsed.payload.textHash) {
     return {
       status: "changed",
-      reason: "The email text differs from the text that was checked.",
+      reason: "The email text differs from the checked draft. Paste only the message text, without an added signature.",
       payload: parsed.payload,
+      legacyV1: parsed.version === 1,
     };
   }
   return {
     status: "unchanged",
-    reason: "Signature is valid and the text matches the checked draft.",
+    reason:
+      parsed.version === 2
+        ? "Signature is valid and the pasted subject/body matches the checked draft (normalizing line breaks, spacing, NBSP, and quote marks)."
+        : "Legacy v1 proof signature is valid and the pasted text matches the checked draft.",
     payload: parsed.payload,
+    legacyV1: parsed.version === 1,
   };
 }

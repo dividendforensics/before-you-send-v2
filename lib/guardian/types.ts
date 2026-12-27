@@ -29,10 +29,15 @@ export interface EmailClaimCheckItem {
   explanation: string;
   judgesAgree: boolean | null;
   mode: "ai" | "offline" | "none";
+  closestSourceHint?: {
+    emailFigure: string;
+    sourceFigure: string;
+    quote: string;
+  };
 }
 
 export interface EmailFactCheckSummary {
-  mode: "rules" | "rules+bedrock";
+  mode: "rules" | "rules+bedrock" | "partial";
   totalClaims: number;
   checkedClaims: number;
   supportedCount: number;
@@ -73,7 +78,8 @@ export type ApprovalErrorCode =
   | "ERR_TOKEN_STORE_SATURATED"
   | "ERR_PROOF_KEY_UNCONFIGURED"
   | "ERR_PROOF_HOLD_BLOCKED"
-  | "ERR_UNCONFIRMED_REVIEW";
+  | "ERR_UNCONFIRMED_REVIEW"
+  | "ERR_HOLD_EXECUTION_BLOCKED";
 
 export interface ExecutionResult {
   ok: boolean;

@@ -1,34 +1,67 @@
-# AWS Amplify Preview / Production Deploy & Cost Safety Plan
+# AWS Amplify Gen 3 Preview / Production Deploy & Cost Safety Plan
 
-> **Status:** Draft prepared for approval (**no AWS login, deploy, or paid resource created yet**).
+> **Status:** Draft prepared for owner review (**no AWS login, deploy, or paid resource created yet**).
+> Target stack: **AWS Amplify Gen 3** (`amplify.jsonc`, Node.js 24 runtime, `@aws-amplifygen3/adapter-nextjs`). Do **not** mix legacy Gen 1/2 Amplify Hosting settings or console guides.
 
-## 1. Environment Variables (Set in Amplify Console — NEVER Commit Values)
+## 1. Amplify Gen 3 Basic Plan Limits (Official Warning)
+
+- Basic tier is **$0 / month**, **NOT unlimited**:
+  - Account-wide monthly pool (resets on the **1st** of each month, **shared across all apps in the AWS account**):
+    - **Compute (including builds!):** `5 vCPU-hours` and `400 GB-hours`
+    - **CDN requests:** `1,000,000`
+    - **Data transfer:** `100 GB`
+  - **Hard limit behavior:** Exceeding compute limits **stops the live server and blocks new builds** until the next monthly reset (or upgrading to Pro at `$20 / month` — **never upgrade without explicit owner approval**).
+- Operational discipline:
+  - Disable automatic deploy on every git push; **batch deploys**.
+  - After the first preview deploy, check the **Amplify Gen 3 usage screen** to record 1-build compute cost and estimate remaining judging-window runway.
+  - Note: **Preview URLs are public by URL** (anyone who has the link can open them). Do **not** post preview URLs in public posts or articles.
+
+## 2. Node 24 Runtime & Preview Secrets (CLI)
+
+- Amplify Gen 3 builds and runs on **Node.js 24**. GitHub CI verifies both Node `22` and Node `24`, plus Chromium `browser-qa` on Node `24`.
+- Set secrets strictly with `--secret` (**never** print, commit, or paste secret values into logs or reports). Use **separate keys** for `preview` and `production`:
+
+```powershell
+# Run ONLY after owner finishes `aws login` and confirms app name != preserved v1 app
+aws sts get-caller-identity
+aws amplifygen3 help
+
+aws amplifygen3 var set GUARDIAN_SERVER_SECRET --secret --env preview
+aws amplifygen3 var set GUARDIAN_PROOF_PRIVATE_KEY --secret --env preview
+aws amplifygen3 var set GUARDIAN_PROOF_KEY_ID bys-preview-2026-12 --env preview
+```
+
+*(Variables take effect on the next deploy. For key rotation, keep old public SPKI keys in `GUARDIAN_PROOF_PUBLIC_KEYS_JSON` so previously issued `/proof#v2...` links stay verifiable.)*
 
 | Variable | Required | Scope | Purpose |
 | --- | --- | --- | --- |
-| `GUARDIAN_SERVER_SECRET` | Yes | Runtime secret | 32+ random chars for server HMAC `checkToken` (`HTTP 503` fail-closed if unset/short in production). |
-| `GUARDIAN_PROOF_PRIVATE_KEY` | Yes (for `/proof`) | Runtime secret | Fixed Ed25519 PKCS#8 private key (PEM with `\n` or base64url DER). If unset in production, `/proof` link creation fails closed (`503`) while core checking keeps working. |
-| `GUARDIAN_PROOF_KEY_ID` | Recommended | Runtime config | Key rotation identifier (e.g., `bys-2027-01`). |
-| `GUARDIAN_PROOF_PUBLIC_KEYS_JSON` | Optional | Runtime config | JSON map of retired/previous trusted public SPKI keys (`{"old-kid":"<spki-b64>"}`) so older `/proof` links remain verifiable after key rotation. |
-| `TRUST_CLOUDFRONT_VIEWER_ADDRESS` | Conditional | Runtime config | Set to `"1"` **only after verifying** CloudFront overwrites forged client `cloudfront-viewer-address` headers on the live preview URL. |
+| `GUARDIAN_SERVER_SECRET` | Yes | `--secret` | 32+ random chars for server HMAC `checkToken` (`HTTP 503` fail-closed if missing/short in production). |
+| `GUARDIAN_PROOF_PRIVATE_KEY` | Yes (for `/proof`) | `--secret` | Fixed Ed25519 PKCS#8 private key (PEM with `\n` or base64url DER). Missing in production disables proof signing (`503`). |
+| `GUARDIAN_PROOF_KEY_ID` | Recommended | Runtime config | Rotation ID (e.g., `bys-preview-2026-12`). |
+| `GUARDIAN_PROOF_PUBLIC_KEYS_JSON` | Optional | Runtime config | Map of retired trusted SPKI public keys (`{"old-kid":"<spki-b64>"}`). |
+| `TRUST_CLOUDFRONT_VIEWER_ADDRESS` | Conditional | Runtime config | Set to `"1"` **only after verifying** CloudFront overwrites forged client headers on the live preview URL. |
 | `GUARDIAN_RATE_LIMIT_PER_IP` | Optional | Runtime config | Default `300` checks / `10m` per IP (isolated from Bedrock quota). |
-| `BEDROCK_MODEL_ID` | Optional | Runtime config | Single approved model ID for optional meaning checks (when unset, app stays in built-in rules mode). |
-| `RATE_LIMIT_PER_IP` / `RATE_LIMIT_TOTAL` | Optional | Runtime config | Default `30` / `300` Bedrock calls per `10m`. |
+| `BEDROCK_REGION` + `BEDROCK_MODEL_ID` | Optional (OFF for preview) | Runtime config | **Both** required by `lib/ai.ts`. Only enable after separate owner approval; confirm `aws amplifygen3 integration connect` flow first. Bedrock is billed **separately** from Amplify. |
 
-## 2. Minimal IAM Policy (Only If Bedrock Is Enabled)
+## 3. Preview Deploy Sequence (Bedrock OFF First)
 
-- Attach **one** scoped policy allowing `bedrock:InvokeModel` on **the single chosen model ARN** in one region (no wildcard `*` resources, no admin/S3/DynamoDB write permissions unless later approved).
-
-## 3. Expected Cost Table (Judging Window: Dec 2026 – Feb 2027)
-
-| Service | Usage Assumption | Estimated Cost | Notes |
-| --- | --- | --- | --- |
-| AWS Amplify Hosting (SSR Next.js) | Free tier / low judge traffic (<1,000 requests) | **$0** (within free tier) | Confirm free-tier allowance & billing status in AWS Console before deploying. |
-| Built-in Rules + Ed25519 `/proof` | Server in-memory rules + URL `#fragment` proofs (no DB) | **$0** per check | No database pause risk during 4-week judging window. |
-| Optional Amazon Bedrock | Low-traffic capped testing (`RATE_LIMIT_TOTAL`) | **~$0.10 – $2.00** (est.) | Only incurred if explicitly enabled and approved; AWS Budgets alerts email only (do not hard-stop spending). |
+1. Confirm `aws amplifygen3` target app name is **NOT** the preserved v1 app (`before-you-send`).
+2. Deploy `final/judge-flow` to **preview only** (never `--env production`):
+   `aws amplifygen3 deploy --logs`
+3. Verify on live preview URL:
+   - Fresh incognito: sample email → Fix → Copy → Proof link (`/proof#v2...` on real Amplify domain, **not** `127.0.0.1`) → `Unchanged` / 1-digit `Changed` / 1-byte sig `Invalid`.
+   - **Re-deploy once** and confirm previously issued `/proof#v2...` link still verifies `Unchanged`.
+   - Test forged `cloudfront-viewer-address` header behavior **before** enabling `TRUST_CLOUDFRONT_VIEWER_ADDRESS=1`.
+   - Confirm runtime logs contain **zero** email bodies, keys, or personal data.
+   - Check cold vs warm load time, real mobile device, and Safari/Firefox.
+   - Confirm preserved v1 URL (`https://before-you-send.amplify.app/`) remains untouched.
 
 ## 4. Documented Operational Limits
 
-- **Single-instance memory state:** `jti` replay protection and rate limiting live in server instance memory. Multi-instance strict single-use replay prevention requires a shared atomic store (e.g., DynamoDB conditional write with TTL), which is **not provisioned** without separate approval.
-- **Proof link privacy & short-text commitment:** Each `/proof#...` link includes a 16-byte random `salt` and SHA-256 commitment of canonicalized subject + body (no raw text, addresses, filenames, or secrets). Anyone possessing a proof link can still test guesses against very short/predictable emails.
-- **Rollback plan:** Retain the preserved v1 deployment (`https://before-you-send.amplify.app/`) untouched. Deploy v2 first to a separate preview branch/URL and verify CloudFront headers, Bedrock ON/OFF fallback, and `/proof` verification before requesting production approval.
+- **Single-instance in-memory state:** `jti` replay protection and rate limiting live inside server instance memory (`per-instance` guarantee only). Multi-instance global single-use requires an approved shared atomic store (e.g., DynamoDB conditional write + TTL), which is **not provisioned** without separate approval.
+- **No external send / no attachment content scan:** Guards only pasted drafts, headers, and filenames routed through this app.
+- **Proof link scope & short-text commitment:** `/proof#v2...` verifies subject + body text only (with 16-byte random salt + JSON-array SHA-256 commitment). Very short/predictable emails can still be guessed by someone holding the link.
+- **Official Docs:**
+  - Pricing & limits: https://docs.aws.amazon.com/amplify/latest/userguide/pricing.md
+  - Deploy, secrets & Node 24: https://docs.aws.amazon.com/amplify/latest/userguide/migrate-app.md
+  - Config: https://docs.aws.amazon.com/amplify/latest/userguide/build-settings-configuration.md

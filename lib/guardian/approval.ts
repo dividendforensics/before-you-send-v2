@@ -283,7 +283,7 @@ export function verifyApproval(
 }
 
 export function emptyPersistedGuardianState(): PersistedGuardianState {
-  return { schemaVersion: "v1", saveEnabled: true, receipts: [] };
+  return { schemaVersion: "v1", saveEnabled: false, receipts: [] };
 }
 
 const VALID_WORKFLOWS = new Set<GuardianWorkflow>(["email", "share", "submission"]);
@@ -315,7 +315,7 @@ export function parseSavedGuardianState(raw: string | null | undefined): Persist
   }
   if (obj.schemaVersion !== "v1") return emptyPersistedGuardianState();
 
-  const saveEnabled = typeof obj.saveEnabled === "boolean" ? obj.saveEnabled : true;
+  const saveEnabled = typeof obj.saveEnabled === "boolean" ? obj.saveEnabled : false;
   const receipts: SavedGuardianReceipt[] = [];
   if (Array.isArray(obj.receipts)) {
     for (const entry of obj.receipts.slice(0, 25)) {
@@ -346,8 +346,8 @@ export function parseSavedGuardianState(raw: string | null | undefined): Persist
         findingCount: typeof r.findingCount === "number" && Number.isFinite(r.findingCount) ? Math.max(0, Math.floor(r.findingCount)) : 0,
         blockCount: typeof r.blockCount === "number" && Number.isFinite(r.blockCount) ? Math.max(0, Math.floor(r.blockCount)) : 0,
         appliedAutoFix: Boolean(r.appliedAutoFix),
-        reviewerNote: typeof r.reviewerNote === "string" ? r.reviewerNote.slice(0, 500) : "",
-        receiptText: r.receiptText.slice(0, 20000),
+        reviewerNote: typeof r.reviewerNote === "string" ? redactSensitiveText(r.reviewerNote.slice(0, 500)).redacted.slice(0, 500) : "",
+        receiptText: redactSensitiveText(r.receiptText.slice(0, 20000)).redacted.slice(0, 20000),
       });
     }
   }

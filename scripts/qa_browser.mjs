@@ -5,6 +5,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { createServer } from "node:net";
 import { createRequire } from "node:module";
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,7 +26,20 @@ const runtimeHmacSecret = process.env.GUARDIAN_SERVER_SECRET || randomBytes(32).
 const { privateKey: qaPrivKey } = generateKeyPairSync("ed25519");
 const qaPrivPem = qaPrivKey.export({ type: "pkcs8", format: "pem" }).toString();
 
-const PORT = 3192;
+async function getFreePort() {
+  return await new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+const PORT = await getFreePort();
 const URL = `http://127.0.0.1:${PORT}`;
 const failures = [];
 const JARGON_RE = /\b(HMAC|SHA-256|Synthetic Self-Checks|v1)\b/i;
@@ -111,9 +125,29 @@ const server = spawn(
   },
 );
 
+let serverExitedEarly = false;
+server.on("exit", (code) => {
+  if (code !== null) serverExitedEarly = true;
+});
+
+async function waitForServerOrExit(url, timeoutMs = 30000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (serverExitedEarly) throw new Error("Next.js production server exited before becoming ready");
+    try {
+      const r = await fetch(url);
+      if (r.ok) return true;
+    } catch {
+      // retry
+    }
+    await new Promise((res) => setTimeout(res, 250));
+  }
+  return false;
+}
+
 let browser;
 try {
-  const ready = await waitForServer(URL);
+  const ready = await waitForServerOrExit(URL);
   if (!ready) throw new Error("Next.js production server did not become ready in 30s");
 
   mkdirSync(shotDir, { recursive: true });
@@ -172,10 +206,21 @@ try {
   check(holdResult.sideBySide, "Desktop result screen is not side-by-side!");
   check(holdResult.findingCount === 3, `Expected 3 urgent findings, got ${holdResult.findingCount}`);
   check(holdResult.gateText.includes("3 issues to fix"), `Expected "3 issues to fix" in gate header, got: "${holdResult.gateText.slice(0, 120)}"`);
+  const draftPreviewText = (await dPage.locator('[data-testid="draft-preview"]').innerText()) || "";
+  check(draftPreviewText.includes("sk-•••• (masked)"), "Friendly sk-•••• mask missing in Hold preview!");
+  check(!draftPreviewText.includes("[REDACTED_SECRET_OPENAI_STYLE_KEY]"), "Raw [REDACTED_...] token leaked into visible Hold preview!");
   check(holdResult.srcMark.includes("14%"), `Left source highlight missing 14%: "${holdResult.srcMark}"`);
   check(holdResult.draftMark.includes("18%"), `Right draft highlight missing 18%: "${holdResult.draftMark}"`);
   check(!holdResult.gateText.includes(synthKeyCheck), "Raw synthetic key visible in result screen!");
-  console.log(`DESKTOP_HOLD sideBySide=${holdResult.sideBySide} findings=${holdResult.findingCount} focus=${holdResult.focusedTag} click1Ms=${tClick1Ms}`);
+  const badgeText = (await dPage.locator('[data-testid="fact-engine-badge"]').innerText()).trim();
+  check(badgeText === "Deterministic check", `Expected neutral badge "Deterministic check", got: "${badgeText}"`);
+  const card3InView = await dPage.evaluate(() => {
+    const cards = [...document.querySelectorAll('[data-testid^="finding-"]')];
+    const r = cards[2]?.getBoundingClientRect();
+    return { bottom: r ? Math.round(r.bottom) : null, vh: window.innerHeight, ok: Boolean(r && r.bottom <= window.innerHeight) };
+  });
+  console.log(`DESKTOP_HOLD sideBySide=${holdResult.sideBySide} findings=${holdResult.findingCount} badge="${badgeText}" card3Bottom=${card3InView.bottom}/${card3InView.vh} focus=${holdResult.focusedTag} click1Ms=${tClick1Ms}`);
+  check(card3InView.ok, `Desktop HOLD 3rd card clipped below 900px: bottom=${card3InView.bottom}/${card3InView.vh}`);
 
   // Shot 2: Desktop HOLD
   await dPage.screenshot({ path: join(shotDir, "02-result-hold-1440x900.png"), fullPage: false });
@@ -201,12 +246,16 @@ try {
   check(afterFix.hasUndo, "Undo button missing after Fix it for me!");
   console.log(`DESKTOP_AFTER_FIX readyToSend=true envRemoved=true zeroRedacted=true undo=true click2Ms=${tClick2Ms}`);
 
-  // Click #3: Approve & create proof link (in-place result!)
+  // Click #3: Approve & create proof link (in-place v2 proof link collapsed under Show link!)
   await dPage.locator('[data-testid="approve-email"]').click();
   await dPage.locator('[data-testid="copy-proof-link"]').waitFor({ state: "visible", timeout: 8000 });
   const tClick3Ms = Date.now() - tFlow0;
+  await dPage.locator('[data-testid="proof-url-details"] > summary').click();
   const proofUrlText = (await dPage.locator('[data-testid="proof-url-text"]').innerText()).trim();
-  check(proofUrlText.includes("/proof#v1."), `Invalid proof URL generated: ${proofUrlText}`);
+  await dPage.locator('[data-testid="proof-url-details"] > summary').click();
+  check(proofUrlText.includes("/proof#v2."), `Invalid v2 proof URL generated: ${proofUrlText}`);
+  const decodedV2 = JSON.parse(Buffer.from(proofUrlText.split("#")[1].split(".")[1], "base64url").toString("utf8"));
+  check(decodedV2.v === 2 && !("foundCount" in decodedV2) && !("fixedCount" in decodedV2), `v2 proof must omit foundCount/fixedCount: ${JSON.stringify(decodedV2)}`);
   check(!proofUrlText.includes(synthKeyCheck) && !proofUrlText.includes("revenue") && !proofUrlText.includes(".env"), "Proof URL leaked email content or secret!");
   // Wait for smooth scrollIntoView (triggered 40ms after proof card mount) to settle before asserting viewport visibility.
   let proofInView = false;
@@ -297,21 +346,99 @@ try {
   // Shot 4: Desktop /proof Unchanged
   await pPage.screenshot({ path: join(shotDir, "04-proof-verify-1440x900.png"), fullPage: false });
 
+  // NBSP + line wrap -> STILL Unchanged under v2!
+  const nbspWrapped = afterFix.bodyVal.replace(/\n\n/g, "\u00A0").replace(/revenue grew/, "revenue\ngrew");
+  await pPage.locator('[data-testid="proof-body"]').fill(nbspWrapped);
+  await pPage.locator('[data-testid="proof-result"][data-status="unchanged"]').waitFor({ state: "visible", timeout: 8000 });
+
   // Try changing one number (14% -> 41%)
   await pPage.locator('[data-testid="try-tamper-proof"]').click();
   await pPage.locator('[data-testid="proof-result"][data-status="changed"]').waitFor({ state: "visible", timeout: 8000 });
   const changedBadge = await pPage.locator('[data-testid="proof-status-badge"]').innerText();
   check(changedBadge.includes("Changed after the check"), `Expected Changed badge, got: ${changedBadge}`);
 
-  // Tamper 1 byte of signature in URL fragment -> This proof is not valid
-  const flippedChar = proofUrlText.endsWith("A") ? "B" : "A";
-  const badUrl = `${proofUrlText.slice(0, -1)}${flippedChar}`;
+  // Tamper a real non-padding byte of the signature (char index 10) -> This proof is not valid (and NO proof-metadata!)
+  const [urlBase, urlFrag] = proofUrlText.split("#");
+  const [fVer, fPayload, fSig] = urlFrag.split(".");
+  const badSigChar = fSig[10] === "A" ? "B" : "A";
+  const badUrl = `${urlBase}#${fVer}.${fPayload}.${fSig.slice(0, 10)}${badSigChar}${fSig.slice(11)}`;
   await pPage.goto(badUrl, { waitUntil: "networkidle" });
   await pPage.locator('[data-testid="proof-subject"]').fill(afterFix.subjVal);
   await pPage.locator('[data-testid="proof-body"]').fill(afterFix.bodyVal);
   await pPage.locator('[data-testid="proof-result"][data-status="invalid"]').waitFor({ state: "visible", timeout: 8000 });
-  console.log("INCOGNITO_PROOF_VERIFY unchanged=PASS changed=PASS invalidSig=PASS");
+  check((await pPage.locator('[data-testid="proof-metadata"]').count()) === 0, "Invalid proof must NOT display signed metadata!");
+  console.log("INCOGNITO_PROOF_VERIFY unchanged=PASS nbspWrap=PASS changed=PASS invalidSig=PASS");
   await pCtx.close();
+
+  // Live §1-1, §1-2, §3, and non-numeric CEO resignation browser assertions
+  const r8Src = "Revenue grew 14% to $42.6 million in 2025. Subscription revenue made up 31% of the total. Headcount fell 6% to 420.";
+  const liveEmailCheck = async (body, sourceFacts = r8Src) => {
+    const res = await dPage.evaluate(async ({ b, s }) => {
+      const r = await fetch("/api/guardian", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workflow: "email",
+          payload: {
+            senderEmail: "alex@northwind.example",
+            expectedOrgDomain: "northwind.example",
+            recipients: "team@northwind.example",
+            subject: "Update",
+            body: b,
+            attachments: "",
+            sourceFacts: s,
+            spendApproved: false,
+          },
+        }),
+      });
+      return r.json();
+    }, { b: body, s: sourceFacts });
+    return res;
+  };
+  for (const s11 of [
+    "Subscription revenue grew 18% in 2025.",
+    "Subscription revenue grew 14% in 2025.",
+    "Subscription revenue grew 31% in 2025.",
+  ]) {
+    const rep = await liveEmailCheck(s11);
+    check(rep.gateDecision === "REVIEW", `§1-1 live browser expected REVIEW for "${s11}", got ${rep.gateDecision}`);
+  }
+  for (const s12 of [
+    "Northwind revenue grew 18% in 2025.",
+    "Great news: revenue grew 18% in 2025!",
+    "Our revenue grew 18% in 2025, driven by strong customer demand.",
+    "Revenue reached $46.2 million in 2025.",
+  ]) {
+    const rep = await liveEmailCheck(s12);
+    check(rep.gateDecision === "HOLD", `§1-2 live browser expected HOLD for "${s12}", got ${rep.gateDecision}`);
+  }
+  const repAccurate = await liveEmailCheck("Revenue grew 14% to $42.6 million in 2025, and headcount fell 6% to 420.");
+  check(repAccurate.gateDecision === "CLEAR", `Accurate live check expected CLEAR, got ${repAccurate.gateDecision}`);
+  const repCeo = await liveEmailCheck("Our CEO resigned yesterday.", "");
+  check(repCeo.gateDecision === "REVIEW", `CEO resignation w/o source expected REVIEW, got ${repCeo.gateDecision}`);
+  const repCasual = await liveEmailCheck("Hi team, see you Thursday for lunch.", "");
+  check(repCasual.gateDecision === "CLEAR", `Casual lunch w/o source expected CLEAR, got ${repCasual.gateDecision}`);
+  const repProfit = await liveEmailCheck("Profit grew 22%.");
+  check(repProfit.gateDecision === "REVIEW" && repProfit.factCheck?.claims?.some((c) => c.closestSourceHint?.sourceFigure === "14%"), `Profit grew 22% missing closest hint 14%`);
+  console.log("LIVE_R8_FINAL_FACTS_MATRIX=PASS");
+
+  // Live /api/proof/sign ignores forged foundCount: 999, fixedCount: 999
+  const signNoForged = await dPage.evaluate(async () => {
+    const clean = { senderEmail: "alex@northwind.example", expectedOrgDomain: "northwind.example", recipients: "team@northwind.example", subject: "Lunch", body: "Hi team, see you Thursday for lunch.", attachments: "", sourceFacts: "", spendApproved: false };
+    const r = await fetch("/api/guardian", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ workflow: "email", payload: clean }) });
+    const rep = await r.json();
+    const base = { acknowledgedFindingIds: [], appliedAutoFix: false, approvedAt: new Date().toISOString(), gateDecision: rep.gateDecision, reportInputSha256: rep.inputSha256, reviewerNote: "", scopeBoundaryAck: true, workflow: "email" };
+    const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(base)));
+    const receiptSha256 = [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const sr = await fetch("/api/proof/sign", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workflow: "email", payload: clean, approval: { ...base, receiptSha256 }, checkToken: rep.checkToken, foundCount: 999, fixedCount: 999 }),
+    });
+    return { status: sr.status, body: await sr.json() };
+  });
+  check(signNoForged.status === 200 && signNoForged.body.proofPath.startsWith("/proof#v2.") && !("foundCount" in signNoForged.body.payload) && !("fixedCount" in signNoForged.body.payload), `Forged foundCount/fixedCount leaked into proof: ${JSON.stringify(signNoForged)}`);
+  console.log("LIVE_PROOF_SIGN_IGNORES_FORGED_COUNTS=PASS");
 
   // Live Repro A & C browser check (neither may show Ready to send!)
   await dPage.getByRole("button", { name: /Start over/i }).click();
@@ -330,7 +457,8 @@ try {
   console.log("LIVE_REPRO_A_NOT_READY=PASS");
 
   // Mutate check + direct HTTP security attacks
-  await dPage.locator('[data-testid="clear-history"]').click();
+  // Because local receipt history defaults to opt-in OFF, Delete button must be disabled until user opts in.
+  check(await dPage.locator('[data-testid="clear-history"]').isDisabled(), "Delete history button should be disabled when opt-in save is OFF!");
 
   expectStatus = 403;
   const proofHoldRes = await dPage.evaluate(async () => {
@@ -368,7 +496,7 @@ try {
     return { status: forgedRes.status, body: await forgedRes.json() };
   });
   expectStatus = null;
-  check(directExec.status === 403 && directExec.body.executed === false && directExec.body.code === "ERR_APPROVAL_TAMPERED", "Direct HTTP forged approval attack not blocked!");
+  check(directExec.status === 403 && directExec.body.executed === false && (directExec.body.code === "ERR_HOLD_EXECUTION_BLOCKED" || directExec.body.code === "ERR_APPROVAL_TAMPERED"), `Direct HTTP forged approval attack not blocked: ${JSON.stringify(directExec)}`);
 
   expectStatus = 400;
   const missingDecisionExec = await dPage.evaluate(async () => {
@@ -404,6 +532,26 @@ try {
   expectStatus = null;
   check(noTokExec.status === 403 && noTokExec.body.executed === false && noTokExec.body.code === "ERR_INVALID_SERVER_TOKEN", "Missing HMAC checkToken not blocked!");
 
+  expectStatus = 403;
+  const holdExec = await dPage.evaluate(async () => {
+    const riskyEmail = { senderEmail: "dev@northwind.example", expectedOrgDomain: "northwind.example", recipients: "team@northwind.example", subject: "Keys", body: "Please check password is Secret1234!", attachments: ".env.production", sourceFacts: "", spendApproved: false };
+    const r = await fetch("/api/guardian", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ workflow: "email", payload: riskyEmail }) });
+    const rep = await r.json();
+    const blockIds = (rep.findings || []).filter((f) => f.severity === "block").map((f) => f.id).sort();
+    const base = { acknowledgedFindingIds: blockIds, appliedAutoFix: false, approvedAt: new Date().toISOString(), gateDecision: rep.gateDecision, reportInputSha256: rep.inputSha256, reviewerNote: "", scopeBoundaryAck: true, workflow: "email" };
+    const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(base)));
+    const receiptSha256 = [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const res = await fetch("/api/guardian/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workflow: "email", payload: riskyEmail, approval: { ...base, receiptSha256 }, checkToken: rep.checkToken }),
+    });
+    return { status: res.status, body: await res.json() };
+  });
+  expectStatus = null;
+  check(holdExec.status === 403 && holdExec.body.executed === false && holdExec.body.code === "ERR_HOLD_EXECUTION_BLOCKED", `Expected HOLD execute 403 ERR_HOLD_EXECUTION_BLOCKED, got ${JSON.stringify(holdExec)}`);
+  console.log("LIVE_HOLD_EXECUTE_BLOCKED_403=PASS");
+
   // Rate limit + 413 checks
   const rlPayload = JSON.stringify({ workflow: "email", payload: { senderEmail: "dev@northwind.example", expectedOrgDomain: "northwind.example", recipients: "team@northwind.example", subject: "Hi", body: "See you Thursday for lunch.", attachments: "", sourceFacts: "", spendApproved: false } });
   let multiIpOk = 0;
@@ -428,18 +576,24 @@ try {
   check(r413Guardian.status === 413 && r413Proof.status === 413, `Expected 413 on guardian & proof/sign, got ${r413Guardian.status}/${r413Proof.status}`);
   console.log("LIVE_R6_HTTP_GUARDS=PASS");
 
-  // Also check: Submission synthetic preset -> approve -> reload persistence
+  // Also check: Submission synthetic preset -> opt-in Save in browser -> approve -> reload persistence
   await dPage.goto(URL, { waitUntil: "networkidle" });
   await dPage.locator('[data-testid="tab-submission"]').click();
   await dPage.locator('[data-testid="load-preset-submission"]').click();
   await dPage.locator('[data-testid="gate-status-submission"]').waitFor({ state: "visible" });
   const subText = await dPage.locator('[data-testid="gate-status-submission"]').innerText();
   check(subText.includes("citydatajam.example") && !subText.includes("AWS Amplify Your Ideas"), "Submission synthetic check failed!");
-  await dPage.locator('[data-testid="autofix-submission"]').click();
-  await dPage.waitForTimeout(200);
+  await Promise.all([
+    dPage.waitForResponse((r) => r.url().includes("/api/guardian") && r.status() === 200, { timeout: 8000 }),
+    dPage.locator('[data-testid="autofix-submission"]').click(),
+  ]);
+  await dPage.waitForTimeout(150);
   const subAcks = dPage.locator('[data-testid^="ack-sub-"]');
   for (let i = 0; i < (await subAcks.count()); i += 1) await subAcks.nth(i).check();
   await dPage.locator('[data-testid="ack-scope-boundary"]').check();
+  const saveToggle = dPage.locator('[data-testid="history-panel"] input[type="checkbox"]');
+  check(!(await saveToggle.isChecked()), "Save in browser must default to opt-in OFF!");
+  await saveToggle.check();
   await dPage.locator('[data-testid="approve-submission"]').click();
   await dPage.locator('[data-testid="receipt-submission"]').waitFor({ state: "visible" });
   await dPage.reload({ waitUntil: "networkidle" });
@@ -447,7 +601,7 @@ try {
   await dPage.locator('[data-testid="clear-history"]').click();
 
   console.log(`DESKTOP_ERRORS unexpectedConsole=${consoleErrors.length} expectedSecurityDenies=${expectedSecurityConsoleLogs.length} page=${pageErrors.length}`);
-  check(expectedSecurityConsoleLogs.length === 6, `Expected 6 server deny logs (403,409,403,403,400,403), got ${expectedSecurityConsoleLogs.length}`);
+  check(expectedSecurityConsoleLogs.length === 7, `Expected 7 server deny logs (403,409,403,403,403,400,403), got ${expectedSecurityConsoleLogs.length}`);
   check(consoleErrors.length === 0, `Desktop console errors: ${consoleErrors.join(" | ")}`);
   check(pageErrors.length === 0, `Desktop page errors: ${pageErrors.join(" | ")}`);
   await dCtx.close();
@@ -474,13 +628,23 @@ try {
   await mPage.locator('[data-testid="ready-to-send"]').waitFor({ state: "visible", timeout: 8000 });
   await mPage.evaluate(() => window.scrollTo(0, 0));
   await mPage.waitForTimeout(100);
+  const mReadyCtaInView = await mPage.evaluate(() => {
+    const r = document.querySelector('[data-testid="copy-clean-email"]')?.getBoundingClientRect();
+    return { bottom: r ? Math.round(r.bottom) : null, vh: window.innerHeight, ok: Boolean(r && r.bottom <= window.innerHeight) };
+  });
   await mPage.screenshot({ path: join(shotDir, "07-after-fix-ready-390x844.png"), fullPage: false });
+  check(mReadyCtaInView.ok, `Mobile 07 Ready CTA outside 844px fold: bottom=${mReadyCtaInView.bottom}/${mReadyCtaInView.vh}`);
 
   await mPage.locator('[data-testid="approve-email"]').click();
   await mPage.locator('[data-testid="open-proof-link"]').waitFor({ state: "visible", timeout: 8000 });
   await mPage.locator('[data-testid="open-proof-link"]').click();
   await mPage.locator('[data-testid="proof-result"][data-status="unchanged"]').waitFor({ state: "visible", timeout: 8000 });
+  const mProofBannerInView = await mPage.evaluate(() => {
+    const r = document.querySelector('[data-testid="proof-result"]')?.getBoundingClientRect();
+    return { bottom: r ? Math.round(r.bottom) : null, vh: window.innerHeight, ok: Boolean(r && r.top >= 0 && r.bottom <= window.innerHeight) };
+  });
   await mPage.screenshot({ path: join(shotDir, "08-proof-verify-390x844.png"), fullPage: false });
+  check(mProofBannerInView.ok, `Mobile 08 /proof banner outside 844px fold: bottom=${mProofBannerInView.bottom}/${mProofBannerInView.vh}`);
 
   const mOverflow = await mPage.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
   check(!mOverflow, "Mobile /proof overflow detected!");

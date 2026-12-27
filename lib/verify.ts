@@ -69,7 +69,7 @@ export async function reverifyFix(model: NonNullable<ReturnType<typeof aiModel>>
     });
     return output.verdict === "supported" && quoteAppears(output.quote, excerpt) && figuresInSource(fix, excerpt) !== false;
   } catch (err) {
-    console.error("verify: fix re-check failed, fix not shown", err);
+    console.error("verify: fix re-check failed, fix not shown", err instanceof Error ? err.name : "unknown");
     return false;
   }
 }
@@ -252,7 +252,7 @@ export async function verifyClaim(claim: string, context: string, excerpt: strin
             explanation = `A second check found the source doesn't back this part (${any.kind}): "${any.claimWords}". Read the source yourself.`;
           }
         } catch (err) {
-          console.error("verify: audit failed, verdict kept", err);
+          console.error("verify: audit failed, verdict kept", err instanceof Error ? err.name : "unknown");
         }
       }
       // The fix must pass the code checks and then be found supported when judged again on its own.
@@ -293,7 +293,7 @@ export async function verifyClaim(claim: string, context: string, excerpt: strin
       };
       return result;
     } catch (err) {
-      console.error("verify: model call failed, using offline check", err);
+      console.error("verify: model call failed, using offline check", err instanceof Error ? err.name : "unknown");
       record("ai", false);
       aiFailed = true;
     }

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { allowAi, clientIp } from "@/lib/rate-limit";
 import { redactSensitiveText } from "@/lib/guardian/secrets";
 import { LIMITS, type BedrockCalls } from "@/lib/types";
@@ -24,15 +25,33 @@ export async function POST(req: Request) {
     return Response.json({ error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { status: 413, headers: { "Cache-Control": "no-store" } });
   }
   try {
-    const rawText = await req.text();
-    if (Buffer.byteLength(rawText, "utf8") > MAX_BODY_BYTES) {
-      return Response.json({ error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { status: 413, headers: { "Cache-Control": "no-store" } });
+    let rawText = "";
+    if (req.body) {
+      const reader = req.body.getReader();
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          await reader.cancel();
+          return Response.json({ error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { status: 413, headers: { "Cache-Control": "no-store" } });
+        }
+        rawText += decoder.decode(value, { stream: true });
+      }
+      rawText += decoder.decode();
+    } else {
+      rawText = await req.text();
+      if (Buffer.byteLength(rawText, "utf8") > MAX_BODY_BYTES) {
+        return Response.json({ error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { status: 413, headers: { "Cache-Control": "no-store" } });
+      }
     }
-    const body = JSON.parse(rawText);
+    const body = z.object({ claim: z.string(), context: z.string().optional().default(""), excerpt: z.string() }).parse(JSON.parse(rawText));
     // Server-side redaction ensures direct callers cannot forward raw secrets to Bedrock.
-    claim = redactSensitiveText(String(body?.claim ?? "").slice(0, 1000)).redacted;
-    context = redactSensitiveText(String(body?.context ?? "").slice(0, 200)).redacted;
-    excerpt = redactSensitiveText(String(body?.excerpt ?? "").slice(0, LIMITS.excerptChars)).redacted;
+    claim = redactSensitiveText(body.claim.slice(0, 1000)).redacted;
+    context = redactSensitiveText(body.context.slice(0, 200)).redacted;
+    excerpt = redactSensitiveText(body.excerpt.slice(0, LIMITS.excerptChars)).redacted;
   } catch {
     return Response.json({ error: "Send JSON with `claim` and `excerpt`." }, { status: 400, headers: { "Cache-Control": "no-store" } });
   }

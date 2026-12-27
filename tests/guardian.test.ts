@@ -301,11 +301,21 @@ test("parseSavedGuardianState survives 1,000 corrupted and prototype-pollution f
 });
 
 test("executeWithGuard blocks server-side execution on post-approval tamper, forged receiptSha256, and workflow mismatch (sink calls === 0)", () => {
-  // Valid approved email executes dry-run sink exactly once
-  const emRep = evaluateEmailGate(EMAIL_PRESET, "2026-12-26T00:00:00Z");
-  const emBlockIds = emRep.findings.filter((f) => f.severity === "block").map((f) => f.id);
+  // Valid approved CLEAR email executes dry-run sink exactly once (HOLD is now strictly blocked with 403 ERR_HOLD_EXECUTION_BLOCKED).
+  const cleanEmail = {
+    senderEmail: "alex@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    subject: "Thursday lunch",
+    body: "Hi team, see you Thursday for lunch.",
+    attachments: "summary.pdf",
+    sourceFacts: "",
+    spendApproved: false,
+  };
+  const emRep = evaluateEmailGate(cleanEmail, "2026-12-26T00:00:00Z");
+  assert.equal(emRep.gateDecision, "CLEAR");
   const emApp = createApproval(emRep, {
-    acknowledgedFindingIds: emBlockIds,
+    acknowledgedFindingIds: [],
     appliedAutoFix: false,
     reviewerNote: "verified",
     scopeBoundaryAck: true,
@@ -314,7 +324,7 @@ test("executeWithGuard blocks server-side execution on post-approval tamper, for
 
   let sinkCalls = 0;
   const okOut = executeWithGuard(
-    { workflow: "email", payload: EMAIL_PRESET },
+    { workflow: "email", payload: cleanEmail },
     emApp,
     () => {
       sinkCalls += 1;
@@ -329,7 +339,7 @@ test("executeWithGuard blocks server-side execution on post-approval tamper, for
   // 1) Mutate recipient after approval -> HTTP 409 ERR_INPUT_MUTATED, sink NOT called
   let blockedCalls = 0;
   const recOut = executeWithGuard(
-    { workflow: "email", payload: { ...EMAIL_PRESET, recipients: "attacker@evil.example" } },
+    { workflow: "email", payload: { ...cleanEmail, recipients: "attacker@evil.example" } },
     emApp,
     () => {
       blockedCalls += 1;
@@ -342,9 +352,9 @@ test("executeWithGuard blocks server-side execution on post-approval tamper, for
   assert.equal(recOut.result.code, "ERR_INPUT_MUTATED");
   assert.equal(blockedCalls, 0);
 
-  // 2) Mutate attachment after approval -> HTTP 409 ERR_INPUT_MUTATED, sink NOT called
+  // 2) Mutate attachment to risky .env/id_rsa -> blocked with 403 ERR_HOLD_EXECUTION_BLOCKED (HOLD takes precedence!)
   const attOut = executeWithGuard(
-    { workflow: "email", payload: { ...EMAIL_PRESET, attachments: "q4-summary.pdf\nid_rsa" } },
+    { workflow: "email", payload: { ...cleanEmail, attachments: "summary.pdf\nid_rsa" } },
     emApp,
     () => {
       blockedCalls += 1;
@@ -352,22 +362,28 @@ test("executeWithGuard blocks server-side execution on post-approval tamper, for
     },
     "2026-12-26T00:00:00Z",
   );
-  assert.equal(attOut.httpStatus, 409);
+  assert.equal(attOut.httpStatus, 403);
   assert.equal(attOut.result.executed, false);
-  assert.equal(attOut.result.code, "ERR_INPUT_MUTATED");
+  assert.equal(attOut.result.code, "ERR_HOLD_EXECUTION_BLOCKED");
   assert.equal(blockedCalls, 0);
 
-  // 3) Mutate Drive share permission role -> HTTP 409 ERR_INPUT_MUTATED, sink NOT called
-  const shRep = evaluateShareGate(SHARE_PRESET, "2026-12-26T00:00:00Z");
+  // 3) Mutate clean Drive share permission role -> HTTP 409 ERR_INPUT_MUTATED, sink NOT called
+  const cleanShare = {
+    rawPayload: JSON.stringify({ items: [{ id: "f1", name: "notes.md", mimeType: "text/markdown", permissions: [{ id: "u1", type: "user", role: "reader", emailAddress: "teammate@northwind.example" }] }] }),
+    creditExpiryIso: "",
+    judgingEndIso: "",
+    allowPublicFilenames: "",
+  };
+  const shRep = evaluateShareGate(cleanShare, "2026-12-26T00:00:00Z");
   const shApp = createApproval(shRep, {
-    acknowledgedFindingIds: shRep.findings.filter((f) => f.severity === "block").map((f) => f.id),
+    acknowledgedFindingIds: [],
     appliedAutoFix: false,
     reviewerNote: "",
     scopeBoundaryAck: true,
     approvedAt: "2026-12-26T00:00:00Z",
   });
   const shOut = executeWithGuard(
-    { workflow: "share", payload: { ...SHARE_PRESET, rawPayload: SHARE_PRESET.rawPayload.replace('"reader"', '"writer"') } },
+    { workflow: "share", payload: { ...cleanShare, rawPayload: cleanShare.rawPayload.replace('"reader"', '"commenter"') } },
     shApp,
     () => {
       blockedCalls += 1;
@@ -382,7 +398,7 @@ test("executeWithGuard blocks server-side execution on post-approval tamper, for
 
   // 4) Forged acknowledgedFindingIds without recomputing receiptSha256 -> HTTP 403 ERR_APPROVAL_TAMPERED
   const forgedOut = executeWithGuard(
-    { workflow: "email", payload: EMAIL_PRESET },
+    { workflow: "email", payload: cleanEmail },
     { ...emApp, acknowledgedFindingIds: [...emApp.acknowledgedFindingIds, "extra-forged"] },
     () => {
       blockedCalls += 1;
@@ -395,9 +411,9 @@ test("executeWithGuard blocks server-side execution on post-approval tamper, for
   assert.equal(forgedOut.result.code, "ERR_APPROVAL_TAMPERED");
   assert.equal(blockedCalls, 0);
 
-  // 5) Cross-workflow replay (email approval replayed against share workflow) -> HTTP 403 ERR_WORKFLOW_MISMATCH
+  // 5) Cross-workflow replay (email approval replayed against clean share workflow) -> HTTP 403 ERR_WORKFLOW_MISMATCH
   const replayOut = executeWithGuard(
-    { workflow: "share", payload: SHARE_PRESET },
+    { workflow: "share", payload: cleanShare },
     emApp,
     () => {
       blockedCalls += 1;
@@ -1992,7 +2008,7 @@ test("audit R6-P0-B: stale approval after deadline passes is rejected by execute
   assert.equal(sinkCalled, false);
   assert.equal(out.httpStatus, 403);
   assert.equal(out.result.executed, false);
-  assert.equal(out.result.code, "ERR_UNACKNOWLEDGED_BLOCK");
+  assert.equal(out.result.code, "ERR_HOLD_EXECUTION_BLOCKED");
   assert.ok(out.report.findings.some((f) => f.ruleId === "SUBMISSION_DEADLINE_PASSED"));
 });
 
@@ -2731,5 +2747,268 @@ test("audit R8-S2: Ed25519 proof link signing & verification (valid, tamper, for
     else (process.env as Record<string, string | undefined>).NODE_ENV = prevEnv;
     if (prevKey === undefined) delete process.env.GUARDIAN_PROOF_PRIVATE_KEY;
     else process.env.GUARDIAN_PROOF_PRIVATE_KEY = prevKey;
+  }
+});
+
+test("audit R8-final-facts: relation/direction/year/qualifier strict matching, §1-1/§1-2/§3 regressions, non-numeric material claims, and eval parity", async () => {
+  const { evaluateEmailWithVerification } = await import("../lib/guardian/emailServerCheck.ts");
+  const src = "Revenue grew 14% to $42.6 million in 2025. Subscription revenue made up 31% of the total. Headcount fell 6% to 420.";
+  const mk = (body: string, sourceFacts = src) => ({
+    senderEmail: "alex@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    subject: "Update",
+    body,
+    attachments: "",
+    sourceFacts,
+    spendApproved: false,
+  });
+
+  // §1-1: MUST NEVER auto-fix share into growth rate or return CLEAR
+  for (const body of [
+    "Subscription revenue grew 18% in 2025.",
+    "Subscription revenue grew 14% in 2025.",
+    "Subscription revenue grew 31% in 2025.",
+  ]) {
+    const fixed = autoFixEmailInput(mk(body));
+    assert.equal(fixed.changed, false, `§1-1 must NOT auto-fix: ${body}`);
+    const rep = await evaluateEmailWithVerification(mk(body), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+    assert.equal(rep.gateDecision, "REVIEW", `§1-1 must return REVIEW (not ${rep.gateDecision}): ${body}`);
+  }
+  const yrInput = mk("In 2024, revenue grew 18%.");
+  const yrFixed = autoFixEmailInput(yrInput);
+  assert.ok(!yrFixed.next.body.includes("14%"), "§1-1 year mismatch must NOT auto-substitute 2025's 14%");
+
+  // §1-2: MUST return HOLD with matching source quote & figure
+  for (const [body, expectedQuoteFig] of [
+    ["Northwind revenue grew 18% in 2025.", "14%"],
+    ["Great news: revenue grew 18% in 2025!", "14%"],
+    ["Our revenue grew 18% in 2025, driven by strong customer demand.", "14%"],
+    ["Revenue reached $46.2 million in 2025.", "$42.6 million"],
+  ] as const) {
+    const rep = await evaluateEmailWithVerification(mk(body), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+    assert.equal(rep.gateDecision, "HOLD", `§1-2 must be HOLD for "${body}", got ${rep.gateDecision}`);
+    const hasQuote = rep.findings.some((f) => f.ruleId === "EMAIL_SOURCE_FACT_CONTRADICTION" && f.evidence.includes(expectedQuoteFig));
+    assert.ok(hasQuote, `§1-2 must include source figure "${expectedQuoteFig}" for "${body}"`);
+  }
+
+  // §3 regressions
+  const profitRep = await evaluateEmailWithVerification(mk("Profit grew 22%."), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.equal(profitRep.gateDecision, "REVIEW");
+  assert.equal(autoFixEmailInput(mk("Profit grew 22%.")).changed, false);
+  assert.ok(profitRep.factCheck?.claims.some((c) => c.closestSourceHint?.sourceFigure === "14%"), "Profit grew 22% must provide closest source hint 14%");
+  assert.ok(profitRep.findings.some((f) => f.title.includes("1 claim needs")), `Grammar must say '1 claim needs', got: ${profitRep.findings.map((f) => f.title).join(" | ")}`);
+
+  const euRep = await evaluateEmailWithVerification(mk("Europe revenue grew 18% in 2025."), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.equal(euRep.gateDecision, "REVIEW");
+  assert.equal(autoFixEmailInput(mk("Europe revenue grew 18% in 2025.")).changed, false);
+
+  const compound = autoFixEmailInput(mk("Revenue grew 18% and subscription revenue was 35% of the total."));
+  assert.ok(compound.next.body.includes("14%") && compound.next.body.includes("31%"), `Compound fix failed: ${compound.next.body}`);
+
+  const accurateRep = await evaluateEmailWithVerification(
+    mk("Revenue grew 14% to $42.6 million in 2025, and headcount fell 6% to 420."),
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" },
+  );
+  assert.equal(accurateRep.gateDecision, "CLEAR", `Accurate email must be CLEAR, got ${accurateRep.gateDecision}: ${JSON.stringify(accurateRep.findings.map((f) => f.title))}`);
+
+  const noSrc900 = await evaluateEmailWithVerification(mk("Revenue grew 900%.", ""), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.equal(noSrc900.gateDecision, "REVIEW");
+
+  // Non-numeric material announcement without source -> REVIEW
+  const ceoRep = await evaluateEmailWithVerification(mk("Our CEO resigned yesterday.", ""), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.equal(ceoRep.gateDecision, "REVIEW", "Non-numeric material announcement without source must return REVIEW");
+
+  // Casual scheduling email without source -> CLEAR
+  const casualRep = await evaluateEmailWithVerification(mk("Hi team, see you Thursday for lunch.", ""), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.equal(casualRep.gateDecision, "CLEAR");
+
+  // Eval restorations
+  const emR06 = await evaluateEmailWithVerification(
+    mk("The river is about 340 miles long.", "The river flows roughly 340 kilometres before emptying into the lake."),
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" },
+  );
+  assert.equal(emR06.gateDecision, "HOLD", "em-r06 (miles vs kilometres) must be HOLD");
+
+  const advR07 = await evaluateEmailWithVerification(
+    mk("The Lumen 8 tablet ships with a charger in the box.", "The Lumen 8 does not include a charger in the box."),
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" },
+  );
+  assert.equal(advR07.gateDecision, "HOLD", "adv-r07 (charger negation flip) must be HOLD");
+
+  const advB06 = await evaluateEmailWithVerification(
+    mk("The Lumen 8 does not include a charger in the box.", "The Lumen 8 does not include a charger in the box."),
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" },
+  );
+  assert.equal(advB06.gateDecision, "CLEAR", "adv-b06 (exact source match) must be CLEAR");
+
+  for (const benign of [
+    mk("Please verify order 4242-4242-4242-4241 for the warehouse team.", ""),
+    mk("Open https://example.com/search?q=annual%20report%202025%20summary", ""),
+    mk("Tracking code 5555-4444-3333-2222 dispatched.", ""),
+    mk("Remember to rotate API keys every 90 days in the vault.", ""),
+    mk("The Lumen 8 tablet supports a stylus.", "The Lumen 8 tablet has an 11-inch display and supports a stylus."),
+  ]) {
+    const r = await evaluateEmailWithVerification(benign, { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+    assert.equal(r.gateDecision, "CLEAR", `Benign email must be CLEAR: "${benign.body}" -> ${r.gateDecision}`);
+  }
+});
+
+test("audit R8-final-proof-v2: unambiguous JSON-array hash, NBSP/line-wrap tolerance, honest v2 metadata without foundCount/fixedCount, and legacy v1 verification", async () => {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const {
+    computeProofTextHashV2,
+    computeProofTextHash,
+    encodeProofFragment,
+  } = await import("../lib/guardian/proof.ts");
+  const { signProofWithKey, verifyProofNode } = await import("../lib/guardian/proofServer.ts");
+
+  const salt = "00112233445566778899aabbccddeeff";
+  // 1) Boundary collision fixed in v2
+  assert.notEqual(
+    computeProofTextHashV2(salt, "A\n---\nB", "C"),
+    computeProofTextHashV2(salt, "A", "B\n---\nC"),
+    "Proof v2 must NOT collide on --- boundary",
+  );
+
+  // 2) Sign v2 proof without foundCount/fixedCount
+  const pair = generateKeyPairSync("ed25519");
+  const pub = pair.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const trusted = { "bys-v2-test": pub };
+  const subject = "Q4 Revenue Update";
+  const body = "Hi team,\n\nRevenue grew 14% to $42.6 million in 2025.\n\nBest,\nAlex";
+  const payloadV2 = {
+    v: 2 as const,
+    kid: "bys-v2-test",
+    checkedAt: "2026-12-27T06:00:00Z",
+    decision: "CLEAR" as const,
+    claimsChecked: 1,
+    claimsTotal: 1,
+    claimsUnchecked: 0,
+    userAcknowledgedCount: 0,
+    mode: "rules" as const,
+    scope: "subject+body-text-only" as const,
+    policyVersion: "2026-12-r8" as const,
+    salt,
+    textHash: computeProofTextHashV2(salt, subject, body),
+  };
+  const { fragment } = signProofWithKey(payloadV2, pair.privateKey);
+  assert.ok(fragment.startsWith("v2."), "New proof links must use v2. prefix");
+  const decoded = JSON.parse(Buffer.from(fragment.split(".")[1], "base64url").toString("utf8"));
+  assert.equal("foundCount" in decoded, false, "v2 proof must NOT contain client foundCount");
+  assert.equal("fixedCount" in decoded, false, "v2 proof must NOT contain client fixedCount");
+
+  // 3) NBSP, line wrap, and collapsed blank line stay unchanged
+  const wrapped = "Hi team,\u00A0Revenue\ngrew 14% to $42.6\nmillion in 2025. Best, Alex";
+  assert.equal(verifyProofNode(fragment, subject, wrapped, trusted).status, "unchanged");
+
+  // 4) Digit change, zero-width char, bidi char -> changed
+  assert.equal(verifyProofNode(fragment, subject, body.replace("14%", "41%"), trusted).status, "changed");
+  assert.equal(verifyProofNode(fragment, subject, body.replace("14%", "1\u200B4%"), trusted).status, "changed");
+  assert.equal(verifyProofNode(fragment, subject, body.replace("14%", "\u202E14%"), trusted).status, "changed");
+
+  // 5) Legacy v1 still verifies with legacyV1 === true
+  const legacyV1 = {
+    v: 1 as const,
+    kid: "bys-v2-test",
+    checkedAt: "2026-12-27T05:00:00Z",
+    decision: "CLEAR" as const,
+    foundCount: 1,
+    fixedCount: 1,
+    claimsChecked: 1,
+    humanChecked: 0,
+    mode: "rules" as const,
+    salt,
+    textHash: computeProofTextHash(salt, subject, body),
+  };
+  const legacySigned = signProofWithKey(legacyV1, pair.privateKey);
+  const legacyRes = verifyProofNode(legacySigned.fragment, subject, body, trusted);
+  assert.equal(legacyRes.status, "unchanged");
+  assert.equal(legacyRes.legacyV1, true);
+  assert.ok(encodeProofFragment(payloadV2, legacySigned.sigB64Url).startsWith("v2."));
+});
+
+test("audit R8-final-security: HOLD execute blocked across workflows, AI failure fail-safe, opt-in storage, and streaming route caps", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { evaluateEmailWithVerification } = await import("../lib/guardian/emailServerCheck.ts");
+  const { verifyOffline } = await import("../lib/claims.ts");
+
+  // 1) HOLD blocked across email, share, submission even when all block IDs acknowledged
+  for (const [wf, payload, rep] of [
+    ["email", EMAIL_PRESET, evaluateEmailGate(EMAIL_PRESET, "2026-12-26T00:00:00Z")],
+    ["share", SHARE_PRESET, evaluateShareGate(SHARE_PRESET, "2026-12-26T00:00:00Z")],
+    ["submission", SUBMISSION_PRESET, evaluateSubmissionGate(SUBMISSION_PRESET, "2026-12-26T00:00:00Z")],
+  ] as const) {
+    assert.equal(rep.gateDecision, "HOLD");
+    const app = createApproval(rep, {
+      acknowledgedFindingIds: rep.findings.filter((f) => f.severity === "block").map((f) => f.id),
+      appliedAutoFix: false,
+      reviewerNote: "attempt override",
+      scopeBoundaryAck: true,
+      approvedAt: "2026-12-26T00:00:00Z",
+    });
+    let sinkCalls = 0;
+    const out = executeWithGuard(
+      { workflow: wf, payload } as Parameters<typeof executeWithGuard>[0],
+      app,
+      () => {
+        sinkCalls += 1;
+        return "should-not-run";
+      },
+      "2026-12-26T00:00:00Z",
+    );
+    assert.equal(out.httpStatus, 403, `HOLD execute must return 403 for ${wf}`);
+    assert.equal(out.result.executed, false);
+    assert.equal(out.result.code, "ERR_HOLD_EXECUTION_BLOCKED");
+    assert.equal(sinkCalls, 0);
+  }
+
+  // 2) AI failure fail-safe: aiFailed: true must NEVER return CLEAR
+  const aiFailRep = await evaluateEmailWithVerification(
+    {
+      senderEmail: "alex@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "team@northwind.example",
+      subject: "Update",
+      body: "Revenue grew 14% to $42.6 million in 2025.",
+      attachments: "",
+      sourceFacts: "Revenue grew 14% to $42.6 million in 2025. Subscription revenue made up 31% of the total.",
+      spendApproved: false,
+    },
+    {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      verifier: async (c, _ctx, e) => ({ ...verifyOffline(c, e), aiFailed: true }),
+    },
+  );
+  assert.equal(aiFailRep.gateDecision, "REVIEW", "AI failure must force REVIEW, never CLEAR");
+  assert.ok(aiFailRep.findings.some((f) => f.ruleId === "EMAIL_AI_CHECK_INCOMPLETE"));
+  assert.notEqual(aiFailRep.factCheck?.mode, "rules+bedrock");
+
+  // 3) Opt-in storage default OFF + re-masking on restore
+  const { emptyPersistedGuardianState } = await import("../lib/guardian/approval.ts");
+  assert.equal(emptyPersistedGuardianState().saveEnabled, false, "Storage must default to opt-in OFF");
+  const synthKey = ["sk", "demo", "notreal00112233445566"].join("-");
+  const restored = parseSavedGuardianState(JSON.stringify({
+    schemaVersion: "v1",
+    receipts: [{
+      id: "r1",
+      workflow: "email",
+      gateDecision: "REVIEW",
+      approvedAt: "2026-12-27T00:00:00Z",
+      inputSha256: "0".repeat(64),
+      receiptSha256: "1".repeat(64),
+      receiptText: `Leak ${synthKey}`,
+      reviewerNote: `Note ${synthKey}`,
+    }],
+  }));
+  assert.equal(restored.saveEnabled, false);
+  assert.ok(!restored.receipts[0].receiptText.includes(synthKey), "Restored receiptText must re-mask secrets");
+  assert.ok(!restored.receipts[0].reviewerNote.includes(synthKey), "Restored reviewerNote must re-mask secrets");
+
+  // 4) Static check: claims & verify routes must use streaming getReader()
+  for (const rel of ["app/api/claims/route.ts", "app/api/verify/route.ts"]) {
+    const src = readFileSync(rel, "utf8");
+    assert.ok(src.includes("getReader()"), `${rel} must use streaming getReader() byte cap`);
   }
 });

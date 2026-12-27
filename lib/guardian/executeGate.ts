@@ -64,11 +64,29 @@ export function executeWithGuard(
         ? parsedNow.ms
         : Date.now();
   const freshReport = evaluateFresh(req, effectiveNowIso);
+  const executionMode = "dry-run-local (no external SMTP/Drive/portal call)" as const;
+
+  if (freshReport.gateDecision === "HOLD") {
+    return {
+      httpStatus: 403,
+      report: freshReport,
+      result: {
+        ok: false,
+        executed: false,
+        executionMode,
+        workflow: req.workflow as GuardianWorkflow,
+        code: "ERR_HOLD_EXECUTION_BLOCKED",
+        message: "Execution is blocked while HOLD-level risks remain. Fix or remove the blocking issues first.",
+        expectedInputSha256: approval.reportInputSha256,
+        actualInputSha256: freshReport.inputSha256,
+      },
+    };
+  }
+
   const verifyOpts: VerifyApprovalOptions | undefined = options?.enforceExpiry
     ? { enforceExpiry: true, nowMs: effectiveNowMs, maxAgeMs: options.maxAgeMs }
     : undefined;
   const check = verifyApproval(freshReport, approval, verifyOpts);
-  const executionMode = "dry-run-local (no external SMTP/Drive/portal call)" as const;
 
   if (!check.ok) {
     const httpStatus: 403 | 409 = check.code === "ERR_INPUT_MUTATED" ? 409 : 403;

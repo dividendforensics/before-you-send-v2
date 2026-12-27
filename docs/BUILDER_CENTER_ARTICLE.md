@@ -35,8 +35,8 @@ Three real bugs surfaced during review cycles and reshaped how we built the engi
 
 | Check | Result | Notes |
 | --- | --- | --- |
-| Automated unit, PoC & fuzz tests (`scripts/verify_v2.mjs`) | **64/64 pass**, 0 fail, 0 skip (`claims` 17 + `guardian` 47) | Hygiene scan: 0 secrets, 0 personal emails, 0 local paths |
-| Frozen 100-case synthetic eval (0 lines edited) | `TP=47 TN=49 FP=1 FN=3` (`FPR 2.0%`, `FNR 6.0%`) | Self-authored alongside engine |
+| Automated unit, PoC & fuzz tests (`scripts/verify_v2.mjs`) | **71/71 pass**, 0 fail, 0 skip (`claims` 17 + `guardian` 54) | Hygiene scan: 0 secrets, 0 personal emails, 0 local paths |
+| Frozen 100-case synthetic eval (0 lines edited, real server path, Bedrock OFF) | `TP=47 TN=49 FP=1 FN=3` (`FPR 2.0%`, `FNR 6.0%`; `HOLD=48 REVIEW=21 CLEAR=31`) | All 3 FNs returned `REVIEW` (0 risky `CLEAR`); 18 benign `REVIEW` listed in `eval/GUARDIAN_EVAL_RESULTS.md` |
 | Internal 20-case post-freeze check | `TP=10 TN=9 FP=1 FN=0` | Self-authored; **not** blind or independent |
 | External AI 40-case check (pre-Round-4, non-blind) | `13/20` risky caught, `19/20` benign passed | Author read part of secret code; scored once before fixes |
 | External AI 30-case check (on `0571b5d`, non-blind) | `7/15` risky caught, `12/15` benign passed | Author read prior secret code; scored once before Round 5 |

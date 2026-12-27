@@ -116,7 +116,7 @@ async function safeReadJson(res: Response): Promise<Record<string, unknown> | nu
 function decisionLabel(decision: GuardianReport["gateDecision"]): string {
   if (decision === "HOLD") return "HOLD — Blocking risk detected";
   if (decision === "REVIEW") return "Needs your eyes";
-  return "Ready to send";
+  return "Ready for your review";
 }
 
 function copyToClipboard(text: string, onDone: (msg: string) => void) {
@@ -477,7 +477,7 @@ export default function GuardianWorkspace() {
         setAppliedAutoFix((prev) => ({ ...prev, email: resolvedCount > 0 || changed }));
         flash(
           rep.gateDecision === "CLEAR"
-            ? "Fixed and re-checked: ready to send."
+            ? "Fixed and re-checked: ready for your review."
             : rep.gateDecision === "REVIEW"
               ? "Applied safe fixes — review remaining items."
               : "Applied safe fixes — blocking issues remain.",
@@ -865,8 +865,15 @@ export default function GuardianWorkspace() {
     return spans;
   }, [email.sourceFacts, emailReport, emailFactCheck]);
 
-  // Draft highlights: red ONLY for contradicted claims & detected secrets; green ONLY for supported claims!
-  const safePreviewBody = useMemo(() => redactSensitiveText(email.body).redacted, [email.body]);
+  // Friendly visual mask for secret tokens in preview ONLY (raw secrets never enter preview, DOM, receipt, or storage).
+  const safePreviewBody = useMemo(() => {
+    return redactSensitiveText(email.body)
+      .redacted
+      .replace(/\[REDACTED_SECRET_OPENAI_STYLE_KEY\]/g, "sk-•••• (masked)")
+      .replace(/\[REDACTED_SECRET_GITHUB_TOKEN\]/g, "ghp-•••• (masked)")
+      .replace(/\[REDACTED_SECRET_AWS_ACCESS_KEY\]/g, "AKIA•••• (masked)")
+      .replace(/\[REDACTED_SECRET_[A-Z0-9_]+\]/g, "•••• (key masked)");
+  }, [email.body]);
   const draftSpans: Span[] = useMemo(() => {
     if (!safePreviewBody.trim()) return [];
     const spans: Span[] = [];
@@ -887,8 +894,8 @@ export default function GuardianWorkspace() {
         if (sp) spans.push({ ...sp, tone: "for" });
       }
     }
-    // Highlight redacted secret lines in red so judges see what Fix-it-for-me will remove!
-    for (const m of safePreviewBody.matchAll(/\[REDACTED_[A-Z0-9_]+\]/g)) {
+    // Highlight redacted secret masks in red so judges see what Fix-it-for-me will remove!
+    for (const m of safePreviewBody.matchAll(/(?:sk-•••• \(masked\)|ghp-•••• \(masked\)|AKIA•••• \(masked\)|•••• \(key masked\)|\[REDACTED_[A-Z0-9_]+\])/g)) {
       if (typeof m.index === "number") {
         spans.push({ start: m.index, end: m.index + m[0].length, tone: "against" });
       }
@@ -905,11 +912,12 @@ export default function GuardianWorkspace() {
   }, [email.sourceFacts, sourceSpans]);
 
   const engineChip = (() => {
-    if (!emailFactCheck) return { label: "Built-in rules", cls: "" };
+    if (!emailFactCheck) return { label: "Deterministic check", cls: "" };
     if (emailFactCheck.mode === "rules+bedrock") return { label: "Rules + Amazon Bedrock", cls: "ec-ai" };
-    if (emailFactCheck.limited) return { label: "Bedrock limit reached — built-in rules", cls: "ec-warn" };
-    if (emailFactCheck.aiFailed) return { label: "Built-in rules (AI unavailable)", cls: "ec-warn" };
-    return { label: "Built-in rules (Amazon Bedrock off)", cls: "" };
+    if (emailFactCheck.mode === "partial" || emailFactCheck.limited || emailFactCheck.aiFailed) {
+      return { label: "Partial AI check — review", cls: "ec-warn" };
+    }
+    return { label: "Deterministic check", cls: "" };
   })();
 
   const fullProofUrl = proofState.proofPath && typeof window !== "undefined"
@@ -956,14 +964,14 @@ export default function GuardianWorkspace() {
               </p>
               <p>
                 <strong>Outcomes:</strong> Hold = blocking risk detected &middot; Needs your eyes = warning, missing
-                source, or disagreement &middot; Ready to send = no issues detected in supplied data (not guaranteed true
-                or safe).
+                source, or disagreement &middot; Ready for your review = no issues detected within the checked scope
+                (not guaranteed true or safe).
               </p>
               <p>
-                <strong>How checks work:</strong> One server check combines rules and Quote Lock (plus optional Amazon
-                Bedrock when enabled). No email body or secret is stored on our server. Approved drafts can include a
-                recipient proof link signed with Ed25519 in the URL fragment, verified locally in the recipient&apos;s
-                browser.
+                <strong>How checks work:</strong> One server check runs deterministic rules and Quote Lock. Amazon
+                Bedrock is off in this preview (when enabled on a deployment, it adds meaning-level review with a usage
+                cap). No email body or secret is stored on our server. Approved drafts can include a recipient proof
+                link signed with Ed25519 (v2) in the URL fragment, verified locally in the recipient&apos;s browser.
               </p>
             </div>
           </details>
@@ -1134,7 +1142,7 @@ export default function GuardianWorkspace() {
               {inputMutatedSinceCheck
                 ? "Draft changed — re-check before sending"
                 : emailReport.gateDecision === "CLEAR"
-                  ? "Ready to send"
+                  ? "Ready for your review"
                   : emailReport.gateDecision === "REVIEW"
                     ? "Needs your eyes"
                     : "Review before you send"}
@@ -1288,12 +1296,12 @@ export default function GuardianWorkspace() {
               {/* STATE 1: CLEAR (Genuine server CLEAR only!) */}
               {emailReport.gateDecision === "CLEAR" && !inputMutatedSinceCheck ? (
                 <div className="ready-card" data-testid="ready-to-send">
-                  <span className="ready-badge">&#10003; Ready to send</span>
-                  <h3>No issues detected in this draft</h3>
+                  <span className="ready-badge">&#10003; Ready for your review</span>
+                  <h3>No issues detected within checked scope</h3>
                   <p>
                     {appliedAutoFix.email && lastFixedCount > 0
-                      ? `Fixed ${lastFixedCount} issue${lastFixedCount === 1 ? "" : "s"} and re-checked on the server. Your draft inputs, preview, and outgoing copy now match.`
-                      : "Server check found no blocking risks or warnings in the supplied text."}
+                      ? `Fixed ${lastFixedCount} issue${lastFixedCount === 1 ? "" : "s"} and re-checked on the server. Checks only pasted text and filenames; does not send email or guarantee truth.`
+                      : "Server check found no blocking risks or warnings in the pasted text and filenames. Does not send email or guarantee truth."}
                   </p>
                   <div className="row gap wrap">
                     <button
@@ -1346,12 +1354,24 @@ export default function GuardianWorkspace() {
                     {emailWarnFindings.map((f) => {
                       const plain = plainEmailSummary(f, email.sourceFacts);
                       const checked = humanCheckedIds.includes(f.id);
+                      const hintItem =
+                        f.ruleId === "EMAIL_UNVERIFIED_CLAIMS"
+                          ? emailFactCheck?.claims.find((c) => c.closestSourceHint)?.closestSourceHint
+                          : undefined;
                       return (
                         <li key={f.id} className="urgent-card u-warn" data-testid={`finding-${f.ruleId}`}>
                           <div className="urgent-top">
                             <strong>{plain.title}</strong>
                             <span className="urgent-idx">Review</span>
                           </div>
+                          {hintItem && (
+                            <p style={{ fontWeight: 700, color: "#0f172a", marginTop: 4 }} data-testid="closest-source-hint">
+                              Your email: {hintItem.emailFigure} &middot; Closest source: {hintItem.sourceFigure}
+                              <span style={{ display: "block", fontWeight: 400, color: "#334155", marginTop: 2 }}>
+                                &ldquo;{hintItem.quote}&rdquo;
+                              </span>
+                            </p>
+                          )}
                           <p>{plain.why}</p>
                           <label className="toggle-row-clean" style={{ marginTop: 8 }}>
                             <input
@@ -1534,7 +1554,10 @@ export default function GuardianWorkspace() {
                           Open proof page &rarr;
                         </Link>
                       </div>
-                      <p className="proof-url-preview" data-testid="proof-url-text">{fullProofUrl}</p>
+                      <details className="payload-preview" data-testid="proof-url-details" style={{ marginTop: 8 }}>
+                        <summary className="small">Show link &#9662;</summary>
+                        <p className="proof-url-preview" data-testid="proof-url-text">{fullProofUrl}</p>
+                      </details>
                     </>
                   )}
 

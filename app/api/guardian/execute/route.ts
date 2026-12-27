@@ -148,27 +148,25 @@ export async function POST(req: NextRequest) {
     let outcome;
     if (reqObj.workflow === "email") {
       const freshReport = await evaluateEmailWithVerification(reqObj.payload, { nowIso: serverNowIso, viewerIp: ip });
-      const check = verifyApproval(freshReport, parsed.data.approval, { enforceExpiry: true, nowMs: serverNowMs });
       const executionMode = "dry-run-local (no external SMTP/Drive/portal call)" as const;
-      if (!check.ok) {
-        const httpStatus = check.code === "ERR_INPUT_MUTATED" ? 409 : 403;
+      if (freshReport.gateDecision === "HOLD") {
         outcome = {
-          httpStatus,
+          httpStatus: 403,
           result: {
             ok: false,
             executed: false,
             executionMode,
             workflow: "email" as const,
-            code: check.code,
-            message: check.message,
+            code: "ERR_HOLD_EXECUTION_BLOCKED",
+            message: "Execution is blocked while HOLD-level risks remain. Fix or remove the blocking issues first.",
             expectedInputSha256: parsed.data.approval.reportInputSha256,
             actualInputSha256: freshReport.inputSha256,
           },
         };
       } else {
-        const tokRes = consumeServerCheckToken(parsed.data.checkToken, "email", freshReport.inputSha256, serverNowMs, freshReport.gateDecision);
-        if (!tokRes.ok) {
-          const httpStatus = tokRes.code === "ERR_INPUT_MUTATED" ? 409 : tokRes.code === "ERR_TOKEN_STORE_SATURATED" ? 503 : 403;
+        const check = verifyApproval(freshReport, parsed.data.approval, { enforceExpiry: true, nowMs: serverNowMs });
+        if (!check.ok) {
+          const httpStatus = check.code === "ERR_INPUT_MUTATED" ? 409 : 403;
           outcome = {
             httpStatus,
             result: {
@@ -176,28 +174,49 @@ export async function POST(req: NextRequest) {
               executed: false,
               executionMode,
               workflow: "email" as const,
-              code: tokRes.code,
-              message: tokRes.message,
+              code: check.code,
+              message: check.message,
               expectedInputSha256: parsed.data.approval.reportInputSha256,
               actualInputSha256: freshReport.inputSha256,
             },
           };
         } else {
-          outcome = {
-            httpStatus: 200,
-            result: {
-              ok: true,
-              executed: true,
-              executionMode,
-              workflow: "email" as const,
-              message: "Approval verified against freshly re-evaluated payload. Executed in dry-run-local mode.",
-              expectedInputSha256: parsed.data.approval.reportInputSha256,
-              actualInputSha256: freshReport.inputSha256,
-              receiptSha256: check.receiptSha256,
-              executedAt: serverNowIso,
-              actionSummary: `Dry-run accepted EMAIL (${freshReport.gateDecision}) input=${freshReport.inputSha256.slice(0, 12)} receipt=${check.receiptSha256.slice(0, 12)}`,
-            },
-          };
+          const tokRes = consumeServerCheckToken(parsed.data.checkToken, "email", freshReport.inputSha256, serverNowMs, freshReport.gateDecision);
+          if (!tokRes.ok) {
+            const httpStatus = tokRes.code === "ERR_INPUT_MUTATED" ? 409 : tokRes.code === "ERR_TOKEN_STORE_SATURATED" ? 503 : 403;
+            outcome = {
+              httpStatus,
+              result: {
+                ok: false,
+                executed: false,
+                executionMode,
+                workflow: "email" as const,
+                code: tokRes.code,
+                message: tokRes.message,
+                expectedInputSha256: parsed.data.approval.reportInputSha256,
+                actualInputSha256: freshReport.inputSha256,
+              },
+            };
+          } else {
+            const reviewTag = freshReport.gateDecision === "REVIEW" ? "REVIEW (User acknowledged — not independent verification)" : "CLEAR";
+            outcome = {
+              httpStatus: 200,
+              result: {
+                ok: true,
+                executed: true,
+                executionMode,
+                workflow: "email" as const,
+                message: freshReport.gateDecision === "REVIEW"
+                  ? "User-acknowledged REVIEW payload verified in dry-run-local mode (not independent verification)."
+                  : "Approval verified against freshly re-evaluated payload. Executed in dry-run-local mode.",
+                expectedInputSha256: parsed.data.approval.reportInputSha256,
+                actualInputSha256: freshReport.inputSha256,
+                receiptSha256: check.receiptSha256,
+                executedAt: serverNowIso,
+                actionSummary: `Dry-run accepted EMAIL (${reviewTag}) input=${freshReport.inputSha256.slice(0, 12)} receipt=${check.receiptSha256.slice(0, 12)}`,
+              },
+            };
+          }
         }
       }
     } else {
@@ -225,7 +244,6 @@ export async function POST(req: NextRequest) {
         { status: 503, headers: NO_STORE_HEADERS },
       );
     }
-    const msg = err instanceof Error ? err.message : "Execution gate error";
-    return NextResponse.json({ ok: false, executed: false, error: msg, message: msg }, { status: 500, headers: NO_STORE_HEADERS });
+    return NextResponse.json({ ok: false, executed: false, error: "Execution gate error.", message: "Execution gate error." }, { status: 500, headers: NO_STORE_HEADERS });
   }
 }

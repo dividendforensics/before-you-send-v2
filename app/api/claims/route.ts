@@ -48,14 +48,32 @@ export async function POST(req: Request) {
     return Response.json({ error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { status: 413, headers: { "Cache-Control": "no-store" } });
   }
   let answer = "";
+  let rawText = "";
   try {
-    const rawText = await req.text();
-    if (Buffer.byteLength(rawText, "utf8") > MAX_BODY_BYTES) {
-      return Response.json({ error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { status: 413, headers: { "Cache-Control": "no-store" } });
+    if (req.body) {
+      const reader = req.body.getReader();
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          await reader.cancel();
+          return Response.json({ error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { status: 413, headers: { "Cache-Control": "no-store" } });
+        }
+        rawText += decoder.decode(value, { stream: true });
+      }
+      rawText += decoder.decode();
+    } else {
+      rawText = await req.text();
+      if (Buffer.byteLength(rawText, "utf8") > MAX_BODY_BYTES) {
+        return Response.json({ error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { status: 413, headers: { "Cache-Control": "no-store" } });
+      }
     }
-    const body = JSON.parse(rawText);
+    const body = z.object({ answer: z.string() }).parse(JSON.parse(rawText));
     // Server-side redaction ensures direct callers cannot forward raw secrets to Bedrock.
-    answer = redactSensitiveText(String(body?.answer ?? "").slice(0, LIMITS.answerChars)).redacted;
+    answer = redactSensitiveText(body.answer.slice(0, LIMITS.answerChars)).redacted;
   } catch {
     return Response.json({ error: "Send JSON with an `answer` field." }, { status: 400, headers: { "Cache-Control": "no-store" } });
   }
@@ -93,7 +111,7 @@ export async function POST(req: Request) {
       log("ai", 1);
       return Response.json(result, { headers: { "Cache-Control": "no-store" } });
     } catch (err) {
-      console.error("claims: model call failed, using offline splitter", err);
+      console.error("claims: model call failed, using offline splitter", err instanceof Error ? err.name : "unknown");
     }
   }
   const split = model ? 1 : 0; // a failed AI call is still a call

@@ -2,7 +2,11 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { verifyApproval } from "@/lib/guardian/index.ts";
 import { evaluateEmailWithVerification } from "@/lib/guardian/emailServerCheck.ts";
-import { computeProofTextHash } from "@/lib/guardian/proof.ts";
+import {
+  computeProofTextHashV2,
+  PROOF_POLICY_VERSION,
+  PROOF_SCOPE,
+} from "@/lib/guardian/proof.ts";
 import {
   getProofPublicKeys,
   mintProofSalt,
@@ -38,14 +42,13 @@ const ApprovalSchema = z.object({
   receiptSha256: z.string().length(64),
 });
 
+// Intentionally ignores any client-supplied foundCount / fixedCount so forged counts can NEVER be signed.
 const SignSchema = z.object({
   workflow: z.literal("email"),
   payload: EmailSchema,
   approval: ApprovalSchema,
   checkToken: z.string().max(1024),
   humanCheckedIds: z.array(z.string().max(120)).max(100).optional().default([]),
-  foundCount: z.number().int().min(0).max(1000).optional().default(0),
-  fixedCount: z.number().int().min(0).max(1000).optional().default(0),
 });
 
 async function readBoundedJson(req: NextRequest): Promise<{ ok: true; data: unknown } | { ok: false; status: number; message: string }> {
@@ -129,7 +132,7 @@ export async function POST(req: NextRequest) {
 
     const serverNowMs = Date.now();
     const serverNowIso = new Date(serverNowMs).toISOString();
-    const { payload, approval, checkToken, humanCheckedIds, foundCount, fixedCount } = parsed.data;
+    const { payload, approval, checkToken, humanCheckedIds } = parsed.data;
 
     // 1) Re-evaluate fresh on the server (single source of truth).
     const freshReport = await evaluateEmailWithVerification(payload, { nowIso: serverNowIso, viewerIp: ip });
@@ -179,20 +182,28 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 6) Sign ONLY minimal hash + metadata (NEVER body, addresses, filenames, or secrets).
+    // 6) Sign ONLY server-computed minimal hash + metadata (NEVER body, addresses, filenames, secrets, or client foundCount/fixedCount).
     const salt = mintProofSalt();
+    const claimsTotal = freshReport.factCheck?.totalClaims ?? 0;
+    const claimsChecked = freshReport.factCheck?.checkedClaims ?? 0;
+    const claimsUnchecked =
+      (freshReport.factCheck?.unverifiedCount ?? 0) +
+      (freshReport.factCheck?.failedCount ?? 0) +
+      (freshReport.factCheck?.skippedCount ?? 0);
     const proofPayload = {
-      v: 1 as const,
+      v: 2 as const,
       kid: keyStatus.activeKid,
       checkedAt: serverNowIso,
       decision: freshReport.gateDecision,
-      foundCount: Math.max(foundCount, freshReport.findings.length),
-      fixedCount: Math.min(1000, fixedCount),
-      claimsChecked: freshReport.factCheck?.checkedClaims ?? 0,
-      humanChecked: freshReport.gateDecision === "REVIEW" ? warnIds.length : 0,
+      claimsChecked,
+      claimsTotal,
+      claimsUnchecked,
+      userAcknowledgedCount: freshReport.gateDecision === "REVIEW" ? warnIds.length : 0,
       mode: freshReport.factCheck?.mode ?? "rules",
+      scope: PROOF_SCOPE,
+      policyVersion: PROOF_POLICY_VERSION,
       salt,
-      textHash: computeProofTextHash(salt, payload.subject, payload.body),
+      textHash: computeProofTextHashV2(salt, payload.subject, payload.body),
     };
 
     const signed = signProofWithKey(proofPayload);
@@ -210,7 +221,6 @@ export async function POST(req: NextRequest) {
     if (err instanceof ServerSecretUnconfiguredError || err instanceof ProofKeyUnconfiguredError) {
       return NextResponse.json({ ok: false, code: err.code, message: err.message }, { status: 503, headers: NO_STORE_HEADERS });
     }
-    const msg = err instanceof Error ? err.message : "Proof signing error";
-    return NextResponse.json({ ok: false, message: msg }, { status: 500, headers: NO_STORE_HEADERS });
+    return NextResponse.json({ ok: false, message: "Internal proof signing error." }, { status: 500, headers: NO_STORE_HEADERS });
   }
 }

@@ -143,7 +143,6 @@ export async function POST(req: NextRequest) {
         { status: 503, headers: NO_STORE_HEADERS },
       );
     }
-    const msg = err instanceof Error ? err.message : "Evaluation error";
-    return NextResponse.json({ error: msg, message: msg }, { status: 500, headers: NO_STORE_HEADERS });
+    return NextResponse.json({ error: "Evaluation error.", message: "Evaluation error." }, { status: 500, headers: NO_STORE_HEADERS });
   }
 }
