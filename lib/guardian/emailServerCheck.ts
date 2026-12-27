@@ -92,19 +92,50 @@ function isBenignNonClaimLine(s: string): boolean {
   return false;
 }
 
+const GREETING_ONLY_RE =
+  /^(?:(?:hi|hello|hey|dear|good\s+(?:morning|afternoon|evening))(?:\s+[\p{L}.'-]+){0,3}|team|everyone|all|folks)\s*[,!:.]*$/iu;
+
+/** R12: with a source pasted, only a bare greeting or sign-off is skipped ("Hi all,"), never "All staff get the stipend." */
+function isSourceBackedGreeting(t: string): boolean {
+  if (SIGNOFF_LINE_RE.test(t) || GREETING_ONLY_RE.test(t)) return true;
+  return /^[A-Z][a-zA-Z.'-]{1,20}(?:\s+[A-Z][a-zA-Z.'-]{1,20})?$/.test(t) && !FACTUAL_BUSINESS_TERM_RE.test(t);
+}
+
+const WEEKDAY_RE = /\b(?:mon|tues|wednes|thurs|fri|satur|sun)days?\b/i;
+const SMALL_TALK_START_RE = /^(?:see you|talk (?:to you|soon)|catch up|let's|looking forward|have a (?:great|good|nice))\b/i;
+const FILLER_RE = /^(?:this|that|with|your|have|will|from|then|there|been|about|see|you|the|and|for|are|our|can|let|today|tomorrow)$/;
+
+/** True when a day or meal sentence may state something the source covers, so it must be checked rather than skipped. */
+function mayRestateSource(t: string, safeSource: string): boolean {
+  if (SMALL_TALK_START_RE.test(t) && !/\d/.test(t)) return false;
+  if (WEEKDAY_RE.test(t) && WEEKDAY_RE.test(safeSource)) return true;
+  const stems = (s: string) =>
+    (normalize(s).match(/[\p{L}\d]{3,}/gu) ?? []).filter((w) => !FILLER_RE.test(w)).map((w) => w.slice(0, 5));
+  const src = new Set(stems(safeSource));
+  return stems(t).some((w) => src.has(w));
+}
+
 /**
  * R11 Problem 1 classifier for source-backed emails:
  * Marks a sentence `non_claim` ONLY for greetings, sign-offs, signature names, questions,
  * scheduling/social lines, or pure closing requests with zero factual assertions.
  * Anything ambiguous is treated as `claim` so Bedrock / REVIEW never skips it!
  */
-function isSourceBackedNonClaim(s: string): boolean {
+function isSourceBackedNonClaim(s: string, safeSource: string): boolean {
   const t = stripUrls(s);
   if (!t || t.length < 4) return true;
   if (REDACTED_TOKEN_RE.test(t)) return true;
-  if (isPureGreetingOrSignoff(t)) return true;
+  if (isSourceBackedGreeting(t)) return true;
   if (t.endsWith("?")) return true;
-  if (CASUAL_PLAN_RE.test(t) && !FACTUAL_BUSINESS_TERM_RE.test(t) && !MATERIAL_EVENT_RE.test(t)) return true;
+  // R12: a day or meal word only means small talk when the sentence has nothing in common with the source.
+  if (
+    CASUAL_PLAN_RE.test(t) &&
+    !FACTUAL_BUSINESS_TERM_RE.test(t) &&
+    !MATERIAL_EVENT_RE.test(t) &&
+    !mayRestateSource(t, safeSource)
+  ) {
+    return true;
+  }
   // Pure polite request / closing prompt without embedded figures or factual claims.
   if (
     BOILERPLATE_REQUEST_RE.test(t) &&
@@ -296,7 +327,7 @@ export async function evaluateEmailWithVerification(
     for (let i = 0; i < allSentences.length; i += 1) {
       const clean = stripUrls(allSentences[i]);
       if (!clean) continue;
-      if (isSourceBackedNonClaim(clean)) {
+      if (isSourceBackedNonClaim(clean, safeSource)) {
         nonClaimCount += 1;
         continue;
       }
@@ -404,6 +435,7 @@ export async function evaluateEmailWithVerification(
       aiFailed?: boolean;
       timedOut?: boolean;
       disagree?: boolean;
+      aiConfirmed?: boolean;
       callsCount?: number;
       statusBucket: "supported" | "contradicted" | "unverified" | "failed";
     }>(toVerify.length);
@@ -468,6 +500,7 @@ export async function evaluateEmailWithVerification(
             aiFailed: Boolean(vr.aiFailed),
             timedOut: timedOutHere,
             disagree: vr.checks?.judgesAgree === false,
+            aiConfirmed: vr.mode === "ai" && vr.verdict === "supported" && vr.quoteFound && vr.checks?.auditPassed === true,
             callsCount,
           };
 
@@ -703,6 +736,23 @@ export async function evaluateEmailWithVerification(
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
     } finally {
       clearTimeout(timer);
+    }
+
+    // R12: the word-level "says the opposite" rule can misread synonyms ("ineligible" vs "not reimbursable").
+    // When Bedrock found word-for-word support and the second check passed, it asks for review instead of blocking.
+    for (const out of outcomes) {
+      if (!out.aiConfirmed) continue;
+      for (let i = findings.length - 1; i >= 0; i -= 1) {
+        const f = findings[i];
+        if (
+          f.ruleId === "EMAIL_SOURCE_FACT_CONTRADICTION" &&
+          f.title === "Email claim contradicts the provided source" &&
+          /says the opposite/i.test(f.explanation) &&
+          f.explanation.startsWith(`Draft states "${redactSensitiveText(out.item.text).redacted}"`)
+        ) {
+          findings.splice(i, 1);
+        }
+      }
     }
 
     // Aggregate in exact body sentence order.

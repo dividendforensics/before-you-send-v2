@@ -3329,3 +3329,71 @@ test("audit R11-ai-bridge: check all source-backed sentences, verified AI consen
   assert.equal(timeoutRes.gateDecision, "REVIEW", "Timed-out check must return REVIEW, never CLEAR");
   assert.ok((timeoutRes.factCheck?.timedOutCount ?? 0) >= 1, "timedOutCount must be >= 1");
 });
+
+test("R12: every statement is checked beside a correct one, and Bedrock-confirmed synonyms never HOLD", async () => {
+  const { evaluateEmailWithVerification } = await import("../lib/guardian/emailServerCheck.ts");
+  const mk = (body: string, sourceFacts: string) => ({
+    senderEmail: "alex@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    subject: "Update",
+    body,
+    attachments: "",
+    sourceFacts,
+    spendApproved: true,
+  });
+  const answer = (verdict: "supported" | "contradicted", judgesAgree = true) => ({
+    verdict,
+    quote: "x",
+    quoteFound: true,
+    counterQuote: "",
+    fix: "",
+    explanation: "mock",
+    checks: {
+      quoteLock: true, figures: null, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree,
+      ...(verdict === "supported" ? { auditPassed: true } : { auditContradicted: true }),
+    },
+    mode: "ai" as const,
+    calls: { judge: 1, audit: 1, fixRecheck: 0, guardrail: 0 },
+  });
+  // A wrong sentence after a correct one used to be skipped, and the email came back CLEAR.
+  const wrong: [string, string][] = [
+    ["All staff get the stipend.", "Only managers get the stipend."],
+    ["All sites open at noon.", "Only the Leeds site opens at noon."],
+    ["Everyone gets a new laptop.", "Only new hires get a laptop."],
+    ["The maintenance is on Saturday afternoon.", "The maintenance is on Sunday morning."],
+    ["Access is reviewed monthly, on the first Tuesday.", "Access is reviewed quarterly, on the first Tuesday."],
+    ["The office will be closed on Monday.", "We are open on Monday."],
+    ["The dinner limit is ninety dollars.", "The dinner limit is sixty dollars."],
+  ];
+  for (const [body, src] of wrong) {
+    const res = await evaluateEmailWithVerification(mk(`The report is ready. ${body}`, `${src} The report is ready.`), {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      verifier: async (claim) => answer(claim.includes("report is ready") ? "supported" : "contradicted"),
+    });
+    assert.equal(res.factCheck?.checkedClaims, 2, `both statements must be checked: "${body}"`);
+    assert.equal(res.gateDecision, "HOLD", `wrong statement must HOLD: "${body}"`);
+  }
+  // Greetings and small talk are still skipped.
+  const chat = await evaluateEmailWithVerification(mk("Hi all,\nThe report is ready. See you Monday!", "The report is ready."), {
+    nowIso: "2026-12-27T00:00:00Z", allowance: "ok", verifier: async () => answer("supported"),
+  });
+  assert.equal(chat.factCheck?.totalClaims, 1);
+  assert.equal(chat.gateDecision, "CLEAR");
+  // Same meaning, different negative word: rules alone read this as the opposite.
+  const same: [string, string][] = [
+    ["Flights under six hours remain ineligible for business class.", "Business class is not reimbursable for flights under six hours."],
+    ["The plan renews for 12 months unless you give written notice.", "The plan renews for 12 months without written notice of cancellation."],
+  ];
+  for (const [body, src] of same) {
+    const ok = await evaluateEmailWithVerification(mk(body, src), {
+      nowIso: "2026-12-27T00:00:00Z", allowance: "ok", verifier: async () => answer("supported", false),
+    });
+    assert.equal(ok.gateDecision, "REVIEW", `confirmed synonym must not HOLD: "${body}"`);
+    const bad = await evaluateEmailWithVerification(mk(body, src), {
+      nowIso: "2026-12-27T00:00:00Z", allowance: "ok", verifier: async () => answer("contradicted"),
+    });
+    assert.equal(bad.gateDecision, "HOLD", `confirmed contradiction must still HOLD: "${body}"`);
+  }
+});
