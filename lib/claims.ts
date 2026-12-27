@@ -376,7 +376,7 @@ export function unitClash(claim: string, source: string): string {
 
 const NEG_RE = /\b(not|no|never|without|none|neither|nor|isn't|doesn't|don't|didn't|won't|wasn't|aren't)\b/i;
 
-/** The source sentence closest to the claim says "not" while the claim doesn't (or the other way round). */
+/** The source clause closest to the claim says "not" while the claim doesn't (or the other way round). */
 function polarityClash(claim: string, source: string): string {
   let best = "";
   let bestO = 0;
@@ -384,8 +384,23 @@ function polarityClash(claim: string, source: string): string {
     const o = overlapWith(claim, sen);
     if (o > bestO) { best = sen; bestO = o; }
   }
-  if (bestO < 0.5) return "";
-  return NEG_RE.test(best) !== NEG_RE.test(claim) ? best : "";
+  if (bestO < 0.45) return "";
+  // Strip parenthetical asides if the claim doesn't overlap them, preventing "(not per substation)" false flips.
+  const withoutParens = best.replace(/\s*\(([^)]*)\)/g, (full, inner: string) =>
+    overlapWith(claim, inner) >= 0.35 ? full : "",
+  );
+  const clauses = withoutParens
+    .split(/;|,?\s+(?:though|although|however|whereas|while)\b|,?\s+and\s+(?=(?:capital|the|a|an|our|their|it|they|we|each|most|all)\b)/i)
+    .map((c) => c.trim())
+    .filter((c) => c.length >= 8);
+  let matchedClause = "";
+  let bestClauseO = 0;
+  for (const c of clauses) {
+    const co = overlapWith(claim, c);
+    if (co > bestClauseO) { matchedClause = c; bestClauseO = co; }
+  }
+  if (!matchedClause || bestClauseO < 0.45) return "";
+  return NEG_RE.test(matchedClause) !== NEG_RE.test(claim) ? best : "";
 }
 
 const SCOPE_RE = /\b(all|every|everyone|only|always|never|none|no one|entire|whole|any)\b/gi;

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { verifyApproval } from "@/lib/guardian/index.ts";
+import { canonicalStringify, evaluateEmailGate, normalizeEmailInput, sha256Hex, verifyApproval } from "@/lib/guardian/index.ts";
 import { evaluateEmailWithVerification } from "@/lib/guardian/emailServerCheck.ts";
 import {
   computeProofTextHashV2,
@@ -13,7 +13,13 @@ import {
   ProofKeyUnconfiguredError,
   signProofWithKey,
 } from "@/lib/guardian/proofServer.ts";
-import { consumeServerCheckToken, ServerSecretUnconfiguredError } from "@/lib/guardian/serverToken.ts";
+import {
+  consumeServerCheckToken,
+  EMAIL_CACHE_TTL_MS,
+  ServerSecretUnconfiguredError,
+  verifyServerCheckToken,
+} from "@/lib/guardian/serverToken.ts";
+import type { GuardianReport } from "@/lib/guardian/types.ts";
 import { allowGuardian, clientIp } from "@/lib/rate-limit.ts";
 
 const MAX_BODY_BYTES = 128 * 1024;
@@ -134,8 +140,56 @@ export async function POST(req: NextRequest) {
     const serverNowIso = new Date(serverNowMs).toISOString();
     const { payload, approval, checkToken, humanCheckedIds } = parsed.data;
 
-    // 1) Re-evaluate fresh on the server (single source of truth).
-    const freshReport = await evaluateEmailWithVerification(payload, { nowIso: serverNowIso, viewerIp: ip });
+    // 1) Reuse server-signed checkToken verdict when unchanged within 10m (0 duplicate Bedrock calls),
+    //    always re-running the fast deterministic gate so HOLD can NEVER be bypassed.
+    const freshInputSha256 = sha256Hex(canonicalStringify(normalizeEmailInput(payload)));
+    const detReport = evaluateEmailGate(payload, serverNowIso);
+    const tokPeek = verifyServerCheckToken(checkToken, "email", freshInputSha256, serverNowMs);
+    let freshReport: GuardianReport;
+    if (
+      detReport.gateDecision !== "HOLD" &&
+      tokPeek.ok &&
+      serverNowMs - tokPeek.payload.iat <= EMAIL_CACHE_TTL_MS &&
+      tokPeek.payload.d &&
+      tokPeek.payload.es
+    ) {
+      const es = tokPeek.payload.es;
+      const warnFindings = es.w.map((id) => ({
+        id,
+        workflow: "email" as const,
+        ruleId: "EMAIL_UNVERIFIED_CLAIMS",
+        severity: "warn" as const,
+        title: "Item requires review",
+        evidence: "",
+        explanation: "Carried forward from server-signed checkToken.",
+        suggestedFix: "Confirm manually.",
+        autoFixable: false,
+      }));
+      freshReport = {
+        ...detReport,
+        gateDecision: tokPeek.payload.d,
+        findings: warnFindings,
+        factCheck: {
+          mode: es.m,
+          totalClaims: es.ct,
+          checkedClaims: es.cc,
+          supportedCount: Math.max(0, es.cc - es.cu),
+          contradictedCount: 0,
+          unverifiedCount: es.cu,
+          disagreementCount: 0,
+          failedCount: 0,
+          skippedCount: 0,
+          limited: "",
+          aiFailed: false,
+          uncheckedCount: es.cu,
+          bedrockCalls: 0,
+          cachedFromToken: true,
+          claims: [],
+        },
+      };
+    } else {
+      freshReport = await evaluateEmailWithVerification(payload, { nowIso: serverNowIso, viewerIp: ip });
+    }
 
     // 2) Refuse proof signing for HOLD drafts (zero signatures issued).
     if (freshReport.gateDecision === "HOLD") {

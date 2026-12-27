@@ -3100,3 +3100,232 @@ test("audit R9-final-rules: residual-word allowlist, reverse source restrictors,
   assert.equal((await evaluateEmailWithVerification(demoFx.next, { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" })).gateDecision, "CLEAR");
   assert.equal((await evaluateEmailWithVerification(mk("Hi team, see you Thursday for lunch.", ""), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" })).gateDecision, "CLEAR");
 });
+
+test("audit R11-ai-bridge: check all source-backed sentences, verified AI consensus, 4-way concurrency + timeout, and per-call budget", async () => {
+  const { evaluateEmailWithVerification } = await import("../lib/guardian/emailServerCheck.ts");
+  const { autoFixEmailInput: _unused } = await import("../lib/guardian/index.ts");
+  void _unused;
+  const mk = (body: string, sourceFacts: string, subject = "Update") => ({
+    senderEmail: "alex@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    subject,
+    body,
+    attachments: "",
+    sourceFacts,
+    spendApproved: true,
+  });
+
+  // 1) Problem 1: 6 short/non-numeric wrong sentences + 3-sentence combined email MUST NOT return CLEAR (OFF -> REVIEW, AI contradicted -> HOLD).
+  const p1Wrong: [string, string][] = [
+    ["Backups run every week.", "Backups run every month."],
+    ["Free returns apply to all orders.", "Free returns apply only to domestic orders over fifty dollars."],
+    ["Alice leads the project now.", "Bob leads the project and Alice advises him."],
+    ["The data stays in Frankfurt.", "Customer data is stored in Virginia and copied to Dublin."],
+    ["Every customer gets a refund.", "Only customers on the annual plan get a refund."],
+    ["The policy covers contractors.", "The policy covers employees; contractors are excluded."],
+    [
+      "Backups run every month. Free shipping applies to all orders. Customers can cancel any time.",
+      "Backups run every week. Free shipping applies only to domestic orders over $50. Customers cannot cancel during the first year.",
+    ],
+  ];
+  for (const [body, src] of p1Wrong) {
+    const off = await evaluateEmailWithVerification(mk(body, src), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+    assert.notEqual(off.gateDecision, "CLEAR", `R11-P1 OFF must NOT be CLEAR: "${body}"`);
+    assert.ok((off.factCheck?.totalClaims ?? 0) >= 1, `R11-P1 must extract >= 1 statement: "${body}"`);
+
+    const on = await evaluateEmailWithVerification(mk(body, src), {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      verifier: async () => ({
+        verdict: "contradicted",
+        quote: src.split(".")[0] + ".",
+        quoteFound: true,
+        counterQuote: "",
+        fix: "",
+        explanation: "Mocked AI caught contradiction.",
+        checks: { quoteLock: true, figures: null, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree: true, auditContradicted: true },
+        mode: "ai",
+        calls: { judge: 1, audit: 1, fixRecheck: 0, guardrail: 0 },
+      }),
+    });
+    assert.equal(on.gateDecision, "HOLD", `R11-P1 ON with contradicted AI must be HOLD: "${body}"`);
+  }
+
+  // 2) Problem 2: accurate paraphrases (incl. r10_13 subject & r10_17 parenthetical clause) produce 0 false HOLD,
+  //    and verified AI supported + auditPassed=true returns CLEAR.
+  const r10_13 = mk(
+    "Hi Keith,\n\nEngineering's current estimate at Stonegate APIs is that turning on Brotli compression could cut text-heavy API payloads by roughly 18-25%. Just keep the caveat in the deck that we haven't finished validating those numbers against live traffic yet.\n\nBest,\nMaya",
+    "Product engineering at Stonegate APIs estimates that enabling Brotli compression may shrink API payload sizes by approximately 18% to 25% for text-heavy endpoints, though live traffic testing has not yet been completed.",
+    "Brotli compression estimate and caveat",
+  );
+  const r10_17 = mk(
+    "Hi Dana,\n\nHere's a quick recap for the steering committee: Sunfield Energy's Q2 pilot spans three regional Oregon substations with a total capex budget of $420,000 across the whole pilot. Assuming final utility permits clear in time, hardware installation is slated to kick off on July 8.\n\nBest,\nArthur",
+    "Sunfield Energy's Q2 pilot covers 3 regional substations in Oregon. Hardware installation is scheduled to begin on July 8, pending final utility permits, and capital expenditures are budgeted at $420,000 in total (not per substation).",
+    "Steering committee recap: Q2 substation pilot",
+  );
+  assert.notEqual(
+    (await evaluateEmailWithVerification(r10_13, { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" })).gateDecision,
+    "HOLD",
+    "r10_13 bare noun-phrase subject must NOT trigger false HOLD",
+  );
+  assert.notEqual(
+    (await evaluateEmailWithVerification(r10_17, { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" })).gateDecision,
+    "HOLD",
+    "r10_17 parenthetical (not per substation) must NOT trigger false HOLD on July 8 clause",
+  );
+
+  const p2Right: [string, string][] = [
+    ["Support is open on weekdays.", "Support is available on weekdays from nine to six."],
+    ["Our enterprise SLA targets 99.9% uptime.", "Enterprise SLA uptime target is 99.9%."],
+    ["The pilot runs in Oregon.", "The Q2 pilot covers three regional substations in Oregon."],
+    ["Salaried staff get paid twice a month.", "Payroll for salaried employees runs on a semimonthly schedule."],
+    ["The vendor accepts wire transfers.", "Payments to the vendor may be made by ACH or wire transfer."],
+    ["Refunds need director sign-off.", "All refunds require prior written approval from a department director."],
+  ];
+  for (const [body, src] of p2Right) {
+    const res = await evaluateEmailWithVerification(mk(body, src), {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      verifier: async () => ({
+        verdict: "supported",
+        quote: src,
+        quoteFound: true,
+        counterQuote: "",
+        fix: "",
+        explanation: "Verified by mocked AI.",
+        checks: { quoteLock: true, figures: true, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree: true, auditPassed: true },
+        mode: "ai",
+        calls: { judge: 1, audit: 1, fixRecheck: 0, guardrail: 0 },
+      }),
+    });
+    assert.equal(res.gateDecision, "CLEAR", `R11-P2 verified AI paraphrase should be CLEAR: "${body}" -> ${res.gateDecision}: ${JSON.stringify(res.findings.map((f) => f.title))}`);
+  }
+
+  // 2b) Safety: auditPassed=false must NEVER return CLEAR.
+  const auditFailRes = await evaluateEmailWithVerification(
+    mk("Support is open on weekdays.", "Support is available on weekdays from nine to six."),
+    {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      verifier: async () => ({
+        verdict: "not_found",
+        quote: "Support is available on weekdays from nine to six.",
+        quoteFound: true,
+        counterQuote: "",
+        fix: "",
+        explanation: "The second verification check did not complete.",
+        checks: { quoteLock: true, figures: true, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree: true, auditPassed: false },
+        mode: "ai",
+        aiFailed: true,
+        calls: { judge: 1, audit: 1, fixRecheck: 0, guardrail: 0 },
+      }),
+    },
+  );
+  assert.equal(auditFailRes.gateDecision, "REVIEW", "auditPassed=false must stay REVIEW");
+
+  // 2c) Safety: AI saying supported MUST NOT overturn hard qualifier/period mismatch.
+  const hardOverride = await evaluateEmailWithVerification(
+    mk("The annual fee is $4,500.", "The monthly fee is $4,500."),
+    {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      verifier: async () => ({
+        verdict: "supported",
+        quote: "The monthly fee is $4,500.",
+        quoteFound: true,
+        counterQuote: "",
+        fix: "",
+        explanation: "Mocked bad AI approval.",
+        checks: { quoteLock: true, figures: true, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree: true, auditPassed: true },
+        mode: "ai",
+        calls: { judge: 1, audit: 1, fixRecheck: 0, guardrail: 0 },
+      }),
+    },
+  );
+  assert.notEqual(hardOverride.gateDecision, "CLEAR", "AI MUST NOT overturn annual vs monthly hard rule mismatch");
+
+  // 2d) Safety: AI-only contradiction NOT confirmed by audit downgrades to REVIEW (not HOLD).
+  const aiOnlyUnconfirmed = await evaluateEmailWithVerification(
+    mk("Support is open on weekdays.", "Support is available on weekdays from nine to six."),
+    {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      verifier: async () => ({
+        verdict: "contradicted",
+        quote: "Support is available on weekdays from nine to six.",
+        quoteFound: true,
+        counterQuote: "",
+        fix: "",
+        explanation: "Unconfirmed AI mismatch.",
+        checks: { quoteLock: true, figures: true, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree: true, auditContradicted: false },
+        mode: "ai",
+        calls: { judge: 1, audit: 1, fixRecheck: 0, guardrail: 0 },
+      }),
+    },
+  );
+  assert.equal(aiOnlyUnconfirmed.gateDecision, "REVIEW", "Unconfirmed AI-only contradiction must downgrade to REVIEW");
+
+  // 3) Problem 3: 8 claims @ 120ms run with concurrency=4 (< 500ms vs ~960ms sequential) in body order, and timeout -> REVIEW.
+  const eightBody = Array.from({ length: 8 }, (_, i) => `Team milestone ${i + 1} finished on schedule.`).join(" ");
+  const t0 = Date.now();
+  const concRes = await evaluateEmailWithVerification(
+    mk(eightBody, "All eight team milestones finished on schedule during Q4."),
+    {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      timeoutMs: 4000,
+      verifier: async (claim) => {
+        await new Promise((r) => setTimeout(r, 120));
+        return {
+          verdict: "supported",
+          quote: "All eight team milestones finished on schedule during Q4.",
+          quoteFound: true,
+          counterQuote: "",
+          fix: "",
+          explanation: `Checked ${claim}`,
+          checks: { quoteLock: true, figures: true, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree: true, auditPassed: true },
+          mode: "ai",
+          calls: { judge: 1, audit: 1, fixRecheck: 0, guardrail: 0 },
+        };
+      },
+    },
+  );
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 600, `Concurrency=4 expected < 600ms for 8x120ms, got ${elapsedMs}ms`);
+  assert.equal(concRes.factCheck?.claims.length, 8);
+  for (let i = 0; i < 8; i += 1) {
+    assert.ok(concRes.factCheck!.claims[i].text.includes(`milestone ${i + 1}`), `Order mismatch at index ${i}`);
+  }
+  assert.equal(concRes.factCheck?.bedrockCalls, 16, "bedrockCalls must sum judge+audit across 8 claims");
+
+  const timeoutRes = await evaluateEmailWithVerification(
+    mk("Backups run every week.", "Backups run every month."),
+    {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      timeoutMs: 120,
+      verifier: async (_c, _ctx, _ex, _a, opts) => {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 600);
+          opts?.abortSignal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            reject(new Error("Aborted"));
+          });
+        });
+        return {
+          verdict: "supported",
+          quote: "Backups run every month.",
+          quoteFound: true,
+          counterQuote: "",
+          fix: "",
+          explanation: "Should not reach",
+          checks: { quoteLock: true, figures: true, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree: true, auditPassed: true },
+          mode: "ai",
+        };
+      },
+    },
+  );
+  assert.equal(timeoutRes.gateDecision, "REVIEW", "Timed-out check must return REVIEW, never CLEAR");
+  assert.ok((timeoutRes.factCheck?.timedOutCount ?? 0) >= 1, "timedOutCount must be >= 1");
+});

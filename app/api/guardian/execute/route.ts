@@ -1,8 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { executeWithGuard, verifyApproval } from "@/lib/guardian/index.ts";
+import { canonicalStringify, evaluateEmailGate, executeWithGuard, normalizeEmailInput, sha256Hex, verifyApproval } from "@/lib/guardian/index.ts";
 import { evaluateEmailWithVerification } from "@/lib/guardian/emailServerCheck.ts";
-import { consumeServerCheckToken, ServerSecretUnconfiguredError } from "@/lib/guardian/serverToken.ts";
+import {
+  consumeServerCheckToken,
+  EMAIL_CACHE_TTL_MS,
+  ServerSecretUnconfiguredError,
+  verifyServerCheckToken,
+} from "@/lib/guardian/serverToken.ts";
+import type { GuardianReport } from "@/lib/guardian/types.ts";
 import { allowGuardian, clientIp } from "@/lib/rate-limit.ts";
 
 const MAX_BODY_BYTES = 128 * 1024;
@@ -147,7 +153,38 @@ export async function POST(req: NextRequest) {
     const serverNowIso = new Date(serverNowMs).toISOString();
     let outcome;
     if (reqObj.workflow === "email") {
-      const freshReport = await evaluateEmailWithVerification(reqObj.payload, { nowIso: serverNowIso, viewerIp: ip });
+      // Reuse server-signed checkToken verdict when unchanged within 10m (0 duplicate Bedrock calls),
+      // always running the fast deterministic gate so HOLD can NEVER be bypassed.
+      const freshInputSha256 = sha256Hex(canonicalStringify(normalizeEmailInput(reqObj.payload)));
+      const detReport = evaluateEmailGate(reqObj.payload, serverNowIso);
+      const tokPeek = verifyServerCheckToken(parsed.data.checkToken, "email", freshInputSha256, serverNowMs);
+      let freshReport: GuardianReport;
+      if (
+        detReport.gateDecision !== "HOLD" &&
+        tokPeek.ok &&
+        serverNowMs - tokPeek.payload.iat <= EMAIL_CACHE_TTL_MS &&
+        tokPeek.payload.d &&
+        tokPeek.payload.es
+      ) {
+        const es = tokPeek.payload.es;
+        freshReport = {
+          ...detReport,
+          gateDecision: tokPeek.payload.d,
+          findings: es.w.map((id) => ({
+            id,
+            workflow: "email" as const,
+            ruleId: "EMAIL_UNVERIFIED_CLAIMS",
+            severity: "warn" as const,
+            title: "Item requires review",
+            evidence: "",
+            explanation: "Carried forward from server-signed checkToken.",
+            suggestedFix: "Confirm manually.",
+            autoFixable: false,
+          })),
+        };
+      } else {
+        freshReport = await evaluateEmailWithVerification(reqObj.payload, { nowIso: serverNowIso, viewerIp: ip });
+      }
       const executionMode = "dry-run-local (no external SMTP/Drive/portal call)" as const;
       if (freshReport.gateDecision === "HOLD") {
         outcome = {

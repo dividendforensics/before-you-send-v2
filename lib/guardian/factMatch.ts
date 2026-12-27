@@ -370,6 +370,7 @@ export interface ClauseMatchResult {
   quote: string;
   closestHint?: ClosestSourceHint;
   reason?: string;
+  hardRuleMismatch?: boolean;
 }
 
 /**
@@ -424,11 +425,18 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
   };
 
   if (exactSubjectMatches.length === 0) {
+    // Hard mismatch only when a source sentence shares the same core noun but conflicts on org or QUALIFIER_WORDS.
+    const hardSubjectClash = scoredAll.some(
+      (x) =>
+        x.matchedNouns.length > 0 &&
+        (x.orgMismatch || x.missingQuals.length > 0 || x.extraQuals.length > 0),
+    );
     return {
       status: "mismatch",
       quote: findHint()?.quote ?? "",
       closestHint: findHint(),
       reason: "Metric, qualifier, or subject does not match any single source sentence.",
+      hardRuleMismatch: hardSubjectClash,
     };
   }
 
@@ -447,6 +455,7 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
 
   // Check figure value + relation + direction + from/to/by role compatibility FIRST so clear swaps still trigger HOLD.
   let anyMismatchRelation = false;
+  let hardRelationClash = false;
   for (const cFig of cFigs) {
     const exactMatch = best.sFigs.find((sf) => sf.value === cFig.value && sf.unit === cFig.unit && figuresRelationCompatible(cFig, sf, best.sFigs));
     if (exactMatch) continue;
@@ -455,6 +464,7 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
     const wrongRoleSameVal = best.sFigs.find((sf) => sf.value === cFig.value && sf.unit === cFig.unit && !rolesCompatible(cFig, sf, best.sFigs));
     if (wrongRoleSameVal) {
       anyMismatchRelation = true;
+      hardRelationClash = true;
       continue;
     }
 
@@ -477,6 +487,10 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
         reason: `Direction mismatch: draft says ${cFig.direction}, source says ${oppDir.direction}.`,
       };
     }
+    const knownIncompatible = best.sFigs.some(
+      (sf) => sf.unit === cFig.unit && cFig.relation !== "unknown" && sf.relation !== "unknown" && !figuresRelationCompatible(cFig, sf, best.sFigs),
+    );
+    if (knownIncompatible) hardRelationClash = true;
     anyMismatchRelation = true;
   }
 
@@ -486,6 +500,7 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
       quote: best.sen,
       closestHint: findHint(),
       reason: "Figure relation, direction, or from/to/by position does not match the source sentence.",
+      hardRuleMismatch: hardRelationClash,
     };
   }
 
@@ -496,15 +511,19 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
       quote: best.sen,
       closestHint: findHint(),
       reason: "Draft includes an extra causal or explanatory clause not confirmed by the source sentence.",
+      hardRuleMismatch: true,
     };
   }
   const wordGap = hasMeaningWordGap(core, best.sen, cSig.org);
   if (!wordGap.ok) {
+    const gapTokens = (wordGap.reason?.match(/"([^"]+)"/g) ?? []).map((t) => t.replace(/"/g, "").toLowerCase());
+    const hardWord = gapTokens.some((w) => SOURCE_RESTRICTORS.has(w) || QUALIFIER_WORDS.has(w));
     return {
       status: "mismatch",
       quote: best.sen,
       closestHint: findHint(),
       reason: wordGap.reason,
+      hardRuleMismatch: hardWord,
     };
   }
 

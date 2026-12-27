@@ -1,11 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import {
+  aiConfigured,
+} from "@/lib/ai.ts";
+import {
+  canonicalStringify,
+  evaluateEmailGate,
   evaluateShareGate,
   evaluateSubmissionGate,
+  normalizeEmailInput,
+  sha256Hex,
 } from "@/lib/guardian/index.ts";
 import { evaluateEmailWithVerification } from "@/lib/guardian/emailServerCheck.ts";
-import { issueServerCheckToken, ServerSecretUnconfiguredError } from "@/lib/guardian/serverToken.ts";
+import {
+  EMAIL_CACHE_TTL_MS,
+  getCachedEmailReport,
+  issueServerCheckToken,
+  ServerSecretUnconfiguredError,
+  setCachedEmailReport,
+  verifyServerCheckToken,
+  type SignedEmailSummary,
+} from "@/lib/guardian/serverToken.ts";
+import type { GuardianReport } from "@/lib/guardian/types.ts";
 import { allowGuardian, clientIp } from "@/lib/rate-limit.ts";
 
 const MAX_BODY_BYTES = 128 * 1024;
@@ -51,7 +67,7 @@ const SubmissionSchema = z.object({
 });
 
 const RequestSchema = z.discriminatedUnion("workflow", [
-  z.object({ workflow: z.literal("email"), payload: EmailSchema }),
+  z.object({ workflow: z.literal("email"), payload: EmailSchema, previousCheckToken: z.string().max(2048).optional() }),
   z.object({ workflow: z.literal("share"), payload: ShareSchema }),
   z.object({ workflow: z.literal("submission"), payload: SubmissionSchema }),
 ]);
@@ -127,14 +143,58 @@ export async function POST(req: NextRequest) {
     }
 
     const { workflow, payload } = parsed.data;
-    const serverNowIso = new Date().toISOString();
-    const report =
-      workflow === "email"
-        ? await evaluateEmailWithVerification(payload, { nowIso: serverNowIso, viewerIp: ip })
-        : workflow === "share"
-          ? evaluateShareGate(payload, serverNowIso)
-          : evaluateSubmissionGate(payload, serverNowIso);
-    const checkToken = issueServerCheckToken(workflow, report.inputSha256, Date.now(), undefined, report.gateDecision);
+    const serverNowMs = Date.now();
+    const serverNowIso = new Date(serverNowMs).toISOString();
+    let report: GuardianReport;
+    let emailSummary: SignedEmailSummary | undefined = undefined;
+
+    if (workflow === "email") {
+      const freshInputSha256 = sha256Hex(canonicalStringify(normalizeEmailInput(payload)));
+      const modeTag = aiConfigured() ? "ai" : "rules";
+      const cacheKey = `${freshInputSha256}|${modeTag}`;
+      const prevTok = parsed.data.previousCheckToken;
+      let reused: GuardianReport | null = null;
+      if (prevTok) {
+        const tv = verifyServerCheckToken(prevTok, "email", freshInputSha256, serverNowMs);
+        if (tv.ok && serverNowMs - tv.payload.iat <= EMAIL_CACHE_TTL_MS && tv.payload.d && tv.payload.es) {
+          const cached = getCachedEmailReport<GuardianReport>(cacheKey, serverNowMs);
+          if (cached && cached.inputSha256 === freshInputSha256) {
+            reused = {
+              ...cached,
+              checkedAt: serverNowIso,
+              factCheck: cached.factCheck
+                ? { ...cached.factCheck, cachedFromToken: true, bedrockCalls: 0 }
+                : undefined,
+            };
+          }
+        }
+      }
+      if (reused) {
+        report = reused;
+      } else {
+        // Also check deterministic pre-gate so callers cannot bypass HOLD.
+        const freshEval = await evaluateEmailWithVerification(payload, { nowIso: serverNowIso, viewerIp: ip });
+        report = freshEval;
+        if (freshEval.factCheck && !freshEval.factCheck.aiFailed && !freshEval.factCheck.limited) {
+          setCachedEmailReport(cacheKey, freshEval, serverNowMs);
+        }
+      }
+      emailSummary = {
+        m: report.factCheck?.mode ?? "rules",
+        ct: report.factCheck?.totalClaims ?? 0,
+        cc: report.factCheck?.checkedClaims ?? 0,
+        cu: report.factCheck?.uncheckedCount ?? 0,
+        w: report.findings.filter((f) => f.severity === "warn").map((f) => f.id),
+      };
+      // Keep fast deterministic check synced.
+      void evaluateEmailGate;
+    } else if (workflow === "share") {
+      report = evaluateShareGate(payload, serverNowIso);
+    } else {
+      report = evaluateSubmissionGate(payload, serverNowIso);
+    }
+
+    const checkToken = issueServerCheckToken(workflow, report.inputSha256, serverNowMs, undefined, report.gateDecision, emailSummary);
     return NextResponse.json({ ...report, checkToken }, { status: 200, headers: NO_STORE_HEADERS });
   } catch (err) {
     if (err instanceof ServerSecretUnconfiguredError) {

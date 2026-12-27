@@ -15,6 +15,16 @@ const DOMAIN_PREFIX = "bys-v2:check-token:v1:";
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const DEFAULT_MAX_USED_JTI = 10_000;
+const MAX_CACHED_REPORTS = 256;
+export const EMAIL_CACHE_TTL_MS = 10 * 60 * 1000;
+
+export interface SignedEmailSummary {
+  m: "rules" | "rules+bedrock" | "partial";
+  ct: number; // totalClaims
+  cc: number; // checkedClaims
+  cu: number; // uncheckedCount
+  w: string[]; // warning finding IDs requiring human confirmation on REVIEW
+}
 
 function maxUsedJti(): number {
   const n = Number(process.env.GUARDIAN_MAX_USED_JTI);
@@ -26,6 +36,7 @@ interface TokenPayload {
   w: GuardianWorkflow;
   h: string;
   d?: GateDecision;
+  es?: SignedEmailSummary;
   jti: string;
   iat: number;
   exp: number;
@@ -42,7 +53,43 @@ export class ServerSecretUnconfiguredError extends Error {
 const g = globalThis as typeof globalThis & {
   __bysGuardianHmacSecret?: string;
   __bysGuardianUsedJti?: Map<string, number>;
+  __bysGuardianEmailCache?: Map<string, { expiresAt: number; report: unknown }>;
 };
+
+function getEmailCacheMap(): Map<string, { expiresAt: number; report: unknown }> {
+  if (!g.__bysGuardianEmailCache) {
+    g.__bysGuardianEmailCache = new Map();
+  }
+  return g.__bysGuardianEmailCache;
+}
+
+export function getCachedEmailReport<T>(cacheKey: string, nowMs: number = Date.now()): T | null {
+  const map = getEmailCacheMap();
+  const entry = map.get(cacheKey);
+  if (!entry) return null;
+  if (entry.expiresAt <= nowMs) {
+    map.delete(cacheKey);
+    return null;
+  }
+  return entry.report as T;
+}
+
+export function setCachedEmailReport<T>(cacheKey: string, report: T, nowMs: number = Date.now()): void {
+  const map = getEmailCacheMap();
+  for (const [k, v] of map.entries()) {
+    if (v.expiresAt <= nowMs) map.delete(k);
+  }
+  while (map.size >= MAX_CACHED_REPORTS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+  map.set(cacheKey, { expiresAt: nowMs + EMAIL_CACHE_TTL_MS, report });
+}
+
+export function _resetEmailReportCacheForTests(): void {
+  getEmailCacheMap().clear();
+}
 
 function getUsedJtiMap(): Map<string, number> {
   if (!g.__bysGuardianUsedJti) {
@@ -103,6 +150,7 @@ export function issueServerCheckToken(
   nowMs: number = Date.now(),
   ttlMs: number = DEFAULT_TTL_MS,
   gateDecision?: GateDecision,
+  emailSummary?: SignedEmailSummary,
 ): string {
   if (!Number.isFinite(nowMs) || !Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) {
     throw new RangeError("Invalid server checkToken timestamp or TTL.");
@@ -111,6 +159,7 @@ export function issueServerCheckToken(
     w: workflow,
     h: inputSha256,
     ...(gateDecision !== undefined ? { d: gateDecision } : {}),
+    ...(emailSummary !== undefined ? { es: emailSummary } : {}),
     jti: randomBytes(16).toString("base64url"),
     iat: nowMs,
     exp: nowMs + ttlMs,

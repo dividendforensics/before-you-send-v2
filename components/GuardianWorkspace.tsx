@@ -254,6 +254,8 @@ export default function GuardianWorkspace() {
   const [scopeAck, setScopeAck] = useState<Partial<Record<GuardianWorkflow, boolean>>>({});
   const [reviewerNotes, setReviewerNotes] = useState<Partial<Record<GuardianWorkflow, string>>>({});
   const [busy, setBusy] = useState(false);
+  const [aiEnabled, setAiEnabled] = useState(false);
+  const [checkingWithSource, setCheckingWithSource] = useState(false);
   const [execBusy, setExecBusy] = useState(false);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
@@ -274,6 +276,14 @@ export default function GuardianWorkspace() {
     } finally {
       setHydrated(true);
     }
+    fetch("/api/status", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { ai?: boolean } | null) => {
+        if (d && typeof d.ai === "boolean") setAiEnabled(d.ai);
+      })
+      .catch(() => {
+        // Keep aiEnabled=false on status failure.
+      });
   }, []);
 
   useEffect(() => {
@@ -362,12 +372,18 @@ export default function GuardianWorkspace() {
     setBusy(true);
     setError("");
     const payload = override ?? (wf === "email" ? email : wf === "share" ? share : submission);
+    const hasSrcNow = wf === "email" && ((payload as EmailGateInput).sourceFacts ?? "").trim().length >= 20;
+    if (wf === "email") setCheckingWithSource(hasSrcNow);
     try {
+      const bodyObj =
+        wf === "email"
+          ? { workflow: wf, payload, ...(reports.email?.checkToken ? { previousCheckToken: reports.email.checkToken } : {}) }
+          : { workflow: wf, payload };
       const res = await fetch("/api/guardian", {
         method: "POST",
         cache: "no-store",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workflow: wf, payload }),
+        body: JSON.stringify(bodyObj),
         signal: ctrl.signal,
       });
       if (seq !== reqSeqRef.current) return null;
@@ -413,7 +429,10 @@ export default function GuardianWorkspace() {
       setError(err instanceof Error ? err.message : "Network error while running safety check.");
       return null;
     } finally {
-      if (seq === reqSeqRef.current) setBusy(false);
+      if (seq === reqSeqRef.current) {
+        setBusy(false);
+        setCheckingWithSource(false);
+      }
     }
   }
 
@@ -968,9 +987,11 @@ export default function GuardianWorkspace() {
                 (not guaranteed true or safe).
               </p>
               <p>
-                <strong>How checks work:</strong> One server check runs deterministic rules and Quote Lock. Amazon
-                Bedrock is off in this preview (when enabled on a deployment, it adds meaning-level review with a usage
-                cap). No email body or secret is stored on our server. Approved drafts can include a recipient proof
+                <strong>How checks work:</strong> One server check runs deterministic rules and Quote Lock.{" "}
+                {aiEnabled
+                  ? "Amazon Bedrock is enabled on this deployment to review meaning against your source with a per-call budget and 8-second deadline."
+                  : "Amazon Bedrock is off on this deployment (when enabled, it adds meaning-level review with a per-call budget)."}{" "}
+                No email body or secret is stored on our server. Approved drafts can include a recipient proof
                 link signed with Ed25519 (v2) in the URL fragment, verified locally in the recipient&apos;s browser.
               </p>
             </div>
@@ -1222,11 +1243,18 @@ export default function GuardianWorkspace() {
                 </div>
               )}
 
-              {emailFactCheck && (emailFactCheck.skippedCount > 0 || emailFactCheck.failedCount > 0) && (
-                <p className="note small" style={{ marginTop: 10 }}>
-                  Checked {emailFactCheck.checkedClaims} of {emailFactCheck.totalClaims} claims
+              {emailFactCheck && email.sourceFacts.trim().length >= 20 && (
+                <p
+                  className={emailFactCheck.checkedClaims === 0 ? "note small" : "muted small"}
+                  style={{ marginTop: 10, fontWeight: emailFactCheck.checkedClaims === 0 ? 700 : 400 }}
+                  data-testid="statement-check-count"
+                >
+                  {emailFactCheck.checkedClaims === 0
+                    ? "Nothing here was checked against your source"
+                    : `Checked ${emailFactCheck.checkedClaims} of ${emailFactCheck.totalClaims} statement${emailFactCheck.totalClaims === 1 ? "" : "s"} against your source`}
                   {emailFactCheck.skippedCount > 0 ? ` (${emailFactCheck.skippedCount} skipped)` : ""}
-                  {emailFactCheck.failedCount > 0 ? ` (${emailFactCheck.failedCount} failed)` : ""}.
+                  {emailFactCheck.failedCount > 0 ? ` (${emailFactCheck.failedCount} failed)` : ""}
+                  {emailFactCheck.cachedFromToken ? " · reused recent check" : ""}
                 </p>
               )}
 
@@ -1293,8 +1321,18 @@ export default function GuardianWorkspace() {
                 </div>
               )}
 
-              {/* STATE 1: CLEAR (Genuine server CLEAR only!) */}
-              {emailReport.gateDecision === "CLEAR" && !inputMutatedSinceCheck ? (
+              {/* STATE 0: CHECKING IN PROGRESS (never show green Ready before final server verdict!) */}
+              {busy && checkingWithSource ? (
+                <div className="note small" role="status" data-testid="bedrock-checking-banner" style={{ padding: "14px 16px" }}>
+                  <strong>{aiEnabled ? "Checking meaning with Amazon Bedrock…" : "Checking statements against your source…"}</strong>
+                  <p className="muted small" style={{ margin: "6px 0 0" }}>
+                    Final verdict and proof link stay paused until the server check finishes (8s limit).
+                  </p>
+                </div>
+              ) : emailReport.gateDecision === "CLEAR" &&
+                !inputMutatedSinceCheck &&
+                !(email.sourceFacts.trim().length >= 20 && (emailFactCheck?.checkedClaims ?? 0) === 0) ? (
+                /* STATE 1: CLEAR (Genuine server CLEAR only!) */
                 <div className="ready-card" data-testid="ready-to-send">
                   <span className="ready-badge">&#10003; Ready for your review</span>
                   <h3>No issues detected within checked scope</h3>

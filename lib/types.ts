@@ -23,7 +23,9 @@ export interface Checks {
   grounding: number | null; // Amazon Bedrock Guardrails contextual grounding score, 0 to 1
   groundingThreshold: number | null; // score needed for "supported" (GROUNDING_THRESHOLD)
   groundingFailed: boolean; // the grounding check is set up but the call failed, so this verdict is missing a judge
-  judgesAgree: boolean | null; // the AI judge and the rule-based judge reached the same verdict
+  judgesAgree: boolean | null; // the AI judge and the rule-based judge reached the same verdict (not_found treated as unknown)
+  auditPassed?: boolean; // second adversarial AI check passed with no qualifying problems
+  auditContradicted?: boolean; // second adversarial AI check confirmed an AI-only contradiction
   arithmetic?: { expression: string; value: number | null }[]; // the AI's working, recomputed by code from source numbers (null = rejected)
 }
 

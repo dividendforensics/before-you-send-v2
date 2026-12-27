@@ -13,8 +13,9 @@ function num(name: string, fallback: number): number {
   const n = Number(process.env[name]);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
-// Per connection and for everyone together. Raise them only for a private measuring run (see eval/RESULTS.md).
-const PER_IP = () => num("RATE_LIMIT_PER_IP", 30);
+// Per connection and global cap counted per **actual Bedrock model call** (judge, audit, fix re-check).
+// Raise them only for a private measuring run (see eval/RESULTS.md).
+const PER_IP = () => num("RATE_LIMIT_PER_IP", 60);
 const TOTAL = () => num("RATE_LIMIT_TOTAL", 300);
 
 /** "ok" when this call may use Bedrock; otherwise which limit was reached. */

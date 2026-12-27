@@ -1,9 +1,17 @@
 // Server-only unified email verdict orchestrator (rules + fact-check / optional Bedrock).
 // Single source of truth for gateDecision: clients NEVER override or supply AI verdicts.
+// R11 fixes:
+//   1) When a source (>=20 chars) is pasted, EVERY body sentence not explicitly a greeting/sign-off/
+//      signature/question/scheduling/boilerplate line is checked (no <25-char or non-numeric silent skip).
+//   2) Verified AI consensus: rules `not_found` is unknown (not a conflict); AI `supported` + exact quote +
+//      code checks + passed `audit` (without hard rule mismatch) returns `supported`. AI-only contradiction
+//      requires `audit` confirmation for `HOLD`, else `REVIEW`.
+//   3) Concurrency pool = 4 preserving body order, with whole-request 8s AbortController timeout -> REVIEW.
+//   4) Per-actual-Bedrock-call rate-limit accounting via `consumeBudget` callback.
 // Do NOT re-export from lib/guardian/index.ts (keeps server-only AI dependencies out of client bundle).
 
 import { normalize, splitAnswerOffline, splitSentences, verifyOffline } from "../claims.ts";
-import type { Allowance } from "../verify.ts";
+import type { Allowance, VerifyClaimOptions } from "../verify.ts";
 import type { VerifyResult } from "../types.ts";
 import { evaluateEmailGate } from "./emailGate.ts";
 import { evaluateClauseAgainstSource, splitCompoundClauses } from "./factMatch.ts";
@@ -18,10 +26,21 @@ import type {
 } from "./types.ts";
 
 const MAX_SERVER_CLAIMS = 12;
-const GREETING_OR_SIGNOFF_RE =
-  /^(?:hi|hello|hey|dear|thanks|thank you|best|regards|cheers|sincerely|talk soon|see you|have a great|good (?:morning|afternoon|evening)|안녕하세요|감사합니다|수고하세요)\b/i;
-const CASUAL_PLAN_RE = /\b(?:lunch|dinner|coffee|breakfast|meet(?:ing)?|call you|see you|catch up|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|sprint sync|grab|pickup|점심|저녁|커피|내일|다음주)\b/i;
-const FACTUAL_ASSERTION_RE = /\b(?:met|did not|didn't|was|were|is|are|had|has|have|grew|fell|rose|increased|decreased|dropped|happy|unhappy|satisfied|approved|rejected|completed|failed|cancelled|canceled|launched|shipped|resigned|stepped down|fired|terminated|appointed|acquired|acquisition|merged|merger|bankrupt|sued|lawsuit|indicted|fined|layoffs?|breach|hacked|leaked|signed|closed|won|lost)\b|\d/i;
+const MAX_CONCURRENCY = 4;
+const DEFAULT_TIMEOUT_MS = 8000;
+
+const GREETING_LINE_RE =
+  /^(?:hi|hello|hey|dear|good\s+(?:morning|afternoon|evening)|team|everyone|all|folks|안녕하세요)[,!\s]/i;
+const SIGNOFF_LINE_RE =
+  /^(?:best(?:\s+regards|\s+wishes)?|regards|kind\s+regards|warm\s+regards|thanks|thank\s+you|many\s+thanks|cheers|sincerely|talk\s+soon|see\s+you(?:\s+soon)?|감사합니다|수고하세요|드림|올림)[,.!\s]*$/i;
+const BOILERPLATE_REQUEST_RE =
+  /^(?:let\s+me\s+know\s+(?:if|when|whether)\b|please\s+(?:let\s+me\s+know|send|share|point\s+me|check\s+on|take\s+a\s+look|review\s+when|adjust\s+the|keep\s+the|feel\s+free\s+to\s+reach\s+out|notify|forward|reply)\b|feel\s+free\s+to\s+(?:reach\s+out|reply|ask|ping|call|email)\b|just\s+(?:bumping\s+this\s+thread|following\s+up|checking\s+in|a\s+quick\s+reminder)\b|could\s+you\s+|can\s+you\s+|would\s+you\s+|hope\s+(?:you(?:'re|\s+are)|this\s+finds\s+you)\b|looking\s+forward\s+to\b|thank\s+you\s+for\b|thanks\s+for\b)/i;
+const CASUAL_PLAN_RE =
+  /\b(?:lunch|dinner|coffee|breakfast|meet(?:ing)?|call you|see you|catch up|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|sprint sync|grab|pickup|1:1|works well on my end|are you free|점심|저녁|커피|내일|다음주)\b/i;
+const FACTUAL_BUSINESS_TERM_RE =
+  /\b(?:revenue|profit|margin|sales|cost|trial|customer|goal|headcount|report|contract|acquisition|layoffs?|resigned|backup|shipping|return|refund|cancel|policy|contractor|employee|sla|uptime|fee|price|pricing|discount|payroll|migration|failover|data|stored|stays?|lead(?:s|ing)?|grant|budget|pilot|capex|tax|credit|bonus|installment|invoice|payment)\b/i;
+const FACTUAL_ASSERTION_RE =
+  /\b(?:met|did not|didn't|was|were|is|are|had|has|have|grew|fell|rose|increased|decreased|dropped|happy|unhappy|satisfied|approved|rejected|completed|failed|cancelled|canceled|launched|shipped|resigned|stepped down|fired|terminated|appointed|acquired|acquisition|merged|merger|bankrupt|sued|lawsuit|indicted|fined|layoffs?|breach|hacked|leaked|signed|closed|won|lost)\b|\d/i;
 const MATERIAL_EVENT_RE =
   /\b(?:resigned|resignation|stepped down|fired|terminated|appointed|acquired|acquisition|merged|merger|bankrupt(?:cy)?|insolven(?:t|cy)|sued|lawsuit|antitrust|indicted|fined|fine notice|penalty|layoffs?|workforce reduction|restructuring|data breach|hacked|leaked|recall(?:ed)?|closed the deal|signed (?:the|a) (?:deal|contract|agreement)|met its goal|did not meet its goal|failed to meet)\b/i;
 const BENIGN_ID_OR_REMINDER_RE =
@@ -41,13 +60,58 @@ function stripUrls(s: string): string {
   return s.replace(URL_RE, " ").replace(/\s+/g, " ").trim();
 }
 
+function isPureGreetingOrSignoff(s: string): boolean {
+  const t = stripUrls(s);
+  if (!t) return true;
+  if (SIGNOFF_LINE_RE.test(t)) return true;
+  // Standalone 1-2 word signature name line (no digits, punctuation only commas/periods, short alphabetic words).
+  if (/^[A-Z][a-zA-Z.'-]{1,20}(?:\s+[A-Z][a-zA-Z.'-]{1,20})?$/.test(t) && !FACTUAL_BUSINESS_TERM_RE.test(t)) {
+    return true;
+  }
+  // Short greeting line like "Hi team," or "Dear Maya," with no factual clause attached.
+  if (GREETING_LINE_RE.test(t) && t.length <= 42 && !/\d/.test(t) && !/[.!].+\w/.test(t) && !FACTUAL_BUSINESS_TERM_RE.test(t)) {
+    return true;
+  }
+  if (/^(?:hi|hello|hey|dear)\s+[A-Za-z][A-Za-z\s.'-]{0,24}[,!:]?$/i.test(t) && !FACTUAL_BUSINESS_TERM_RE.test(t)) {
+    return true;
+  }
+  return false;
+}
+
 function isBenignNonClaimLine(s: string): boolean {
   const t = stripUrls(s);
-  if (!t || t.length < 8) return true;
-  if (BENIGN_ID_OR_REMINDER_RE.test(t) && !MATERIAL_EVENT_RE.test(t)) return true;
+  if (!t || t.length < 4) return true;
+  if (isPureGreetingOrSignoff(t)) return true;
+  if (t.endsWith("?")) return true;
+  if (BENIGN_ID_OR_REMINDER_RE.test(t) && !MATERIAL_EVENT_RE.test(t) && !FACTUAL_BUSINESS_TERM_RE.test(t)) return true;
   if (/^\s*(?:order|tracking)\s*(?:code|id|#)?\s*[:#]?\s*[A-Z0-9-]{4,}\b/i.test(t) && !MATERIAL_EVENT_RE.test(t)) return true;
   if (/^(?:open|visit|see)\s*\.?$/i.test(t)) return true;
-  if (CASUAL_PLAN_RE.test(t) && !/\b(?:revenue|profit|margin|sales|cost|trial|customer|goal|headcount|report|contract|acquisition|layoffs?|resigned)\b/i.test(t) && !MATERIAL_EVENT_RE.test(t)) {
+  if (CASUAL_PLAN_RE.test(t) && !FACTUAL_BUSINESS_TERM_RE.test(t) && !MATERIAL_EVENT_RE.test(t)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * R11 Problem 1 classifier for source-backed emails:
+ * Marks a sentence `non_claim` ONLY for greetings, sign-offs, signature names, questions,
+ * scheduling/social lines, or pure closing requests with zero factual assertions.
+ * Anything ambiguous is treated as `claim` so Bedrock / REVIEW never skips it!
+ */
+function isSourceBackedNonClaim(s: string): boolean {
+  const t = stripUrls(s);
+  if (!t || t.length < 4) return true;
+  if (REDACTED_TOKEN_RE.test(t)) return true;
+  if (isPureGreetingOrSignoff(t)) return true;
+  if (t.endsWith("?")) return true;
+  if (CASUAL_PLAN_RE.test(t) && !FACTUAL_BUSINESS_TERM_RE.test(t) && !MATERIAL_EVENT_RE.test(t)) return true;
+  // Pure polite request / closing prompt without embedded figures or factual claims.
+  if (
+    BOILERPLATE_REQUEST_RE.test(t) &&
+    !/\d/.test(t) &&
+    !MATERIAL_EVENT_RE.test(t) &&
+    !/\b(?:refund|cancel|warranty|guarantee|free|only|exclude|excluded|deadline|approved|live|completed|costs?|billed|covers?|applies?|runs?|stays?)\b/i.test(t)
+  ) {
     return true;
   }
   return false;
@@ -57,10 +121,9 @@ function isSubstantiveUncheckableSentence(s: string): boolean {
   const t = stripUrls(s);
   if (t.length < 8 || t.endsWith("?")) return false;
   if (REDACTED_TOKEN_RE.test(t)) return false;
-  if (GREETING_OR_SIGNOFF_RE.test(t) && !/\d/.test(t) && !MATERIAL_EVENT_RE.test(t)) return false;
+  if (isPureGreetingOrSignoff(t)) return false;
   if (isBenignNonClaimLine(s)) return false;
   const words = t.split(/\s+/).filter(Boolean);
-  // Short sentences containing a metric figure ("Profit grew 22%.") MUST still be checked!
   if (/\d/.test(t) && words.length >= 2 && !/^\d[\d.,\s-]*$/.test(t)) return true;
   if (t.length < 18 || words.length < 4) return false;
   if (MATERIAL_EVENT_RE.test(t)) return true;
@@ -75,7 +138,6 @@ function isVerbatimSupportedInSource(claimText: string, safeSource: string): str
     const normSen = normalize(sen);
     if (normSen.includes(normClaim)) return sen;
   }
-  // Check exact short non-numeric assertion contained inside one source sentence (e.g. "The Lumen 8 tablet supports a stylus.")
   if (!/\d/.test(normClaim.replace(/\b(?:lumen|iphone|galaxy|pixel|windows|line|model|series|version|gen)\s+\d+\b/gi, ""))) {
     const stop = new Set(["the", "a", "an", "and", "or", "is", "are", "was", "were", "in", "on", "to", "of", "for", "with", "that", "it"]);
     const words = normClaim.replace(/[^a-z가-힣0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 3 && !stop.has(w));
@@ -92,11 +154,50 @@ function isVerbatimSupportedInSource(claimText: string, safeSource: string): str
   return "";
 }
 
+/** Deterministic non-numeric hard mismatch guard (AI must NOT overturn period/scope/negation swaps). */
+const HARD_PERIOD_GROUPS: string[][] = [
+  ["weekly", "monthly", "daily", "hourly", "quarterly", "annual", "annually", "biweekly", "semimonthly"],
+];
+function hasNonNumericHardMismatch(claimText: string, safeSource: string): boolean {
+  const cNorm = normalize(claimText);
+  const sNorm = normalize(safeSource);
+  // Period swap: claim names a cadence absent from source while source names a different cadence in same group.
+  for (const group of HARD_PERIOD_GROUPS) {
+    const cHits = group.filter((w) => new RegExp(`\\b${w}\\b`).test(cNorm));
+    const sHits = group.filter((w) => new RegExp(`\\b${w}\\b`).test(sNorm));
+    if (cHits.length > 0 && sHits.length > 0 && cHits.every((w) => !sHits.includes(w))) {
+      return true;
+    }
+  }
+  // Negation / exclusion mismatch against single matching source sentence.
+  const cWords = new Set(cNorm.replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 4));
+  for (const sen of splitSentences(safeSource)) {
+    const sSen = normalize(sen);
+    const sWords = sSen.replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 4);
+    const shared = sWords.filter((w) => cWords.has(w));
+    if (shared.length >= 2) {
+      const cNeg = /\b(?:not|no|never|cannot|can't|without|excludes?|excluded)\b/.test(cNorm);
+      const sNeg = /\b(?:not|no|never|cannot|can't|without|excludes?|excluded)\b/.test(sSen);
+      if (cNeg !== sNeg && !/\b(?:not\s+yet|not\s+per)\b/.test(sSen)) return true;
+      // "all/every/any" when source restricts with "only"
+      if (/\b(?:all|every|any)\b/.test(cNorm) && /\bonly\b/.test(sSen) && !/\bonly\b/.test(cNorm)) return true;
+    }
+  }
+  return false;
+}
+
 export interface ServerEmailVerifyOptions {
   nowIso?: string;
   allowance?: Allowance;
   viewerIp?: string;
-  verifier?: (claim: string, context: string, excerpt: string, allowance: Allowance) => Promise<VerifyResult>;
+  timeoutMs?: number;
+  verifier?: (
+    claim: string,
+    context: string,
+    excerpt: string,
+    allowance: Allowance,
+    opts?: VerifyClaimOptions,
+  ) => Promise<VerifyResult>;
 }
 
 /**
@@ -110,24 +211,38 @@ export async function evaluateEmailWithVerification(
   const base = evaluateEmailGate(payload, opts.nowIso);
   const findings: Finding[] = [...base.findings];
   let allowance: Allowance = opts.allowance ?? "per_ip";
+  let consumeBudget: (() => Allowance) | undefined = undefined;
   const safeSourceCheck = redactSensitiveText(payload.sourceFacts ?? "").redacted.trim();
+
   if (opts.allowance === undefined && !opts.verifier && safeSourceCheck.length >= 20 && opts.viewerIp) {
     try {
       const [{ aiConfigured }, { allowAi }] = await Promise.all([
         import("../ai.ts"),
         import("../rate-limit.ts"),
       ]);
-      allowance = aiConfigured() ? allowAi(opts.viewerIp) : "per_ip";
+      if (aiConfigured()) {
+        allowance = "ok";
+        consumeBudget = () => allowAi(opts.viewerIp!);
+      } else {
+        allowance = "per_ip";
+      }
     } catch {
       allowance = "per_ip";
     }
   }
+
   const verifier =
     opts.verifier ??
-    (async (claim: string, context: string, excerpt: string, allow: Allowance): Promise<VerifyResult> => {
+    (async (
+      claim: string,
+      context: string,
+      excerpt: string,
+      allow: Allowance,
+      vOpts?: VerifyClaimOptions,
+    ): Promise<VerifyResult> => {
       if (allow === "ok") {
         const mod = await import("../verify.ts");
-        return mod.verifyClaim(claim, context, excerpt, allow);
+        return mod.verifyClaim(claim, context, excerpt, allow, vOpts);
       }
       return verifyOffline(claim, excerpt);
     });
@@ -166,47 +281,89 @@ export async function evaluateEmailWithVerification(
     });
   }
 
-  // Extract claims strictly from server-side redacted text with URLs stripped so paths/order-IDs aren't treated as claims.
   const safeBody = redactSensitiveText(payload.body ?? "").redacted;
-  const safeSource = redactSensitiveText(payload.sourceFacts ?? "").redacted.trim();
+  const safeSource = safeSourceCheck;
   const bodyForClaims = safeBody.replace(URL_RE, " ");
-  const split = splitAnswerOffline(bodyForClaims, 25);
-  const extracted = split.claims
-    .filter((c) => !isBenignNonClaimLine(c.text) && !REDACTED_TOKEN_RE.test(c.text))
-    .map((c) => ({ id: c.id, text: c.text, context: c.context }));
+  const hasSource = safeSource.length >= 20;
 
-  // Inspect substantive non-numeric/material assertions BOTH with and without source (e.g. "Our CEO resigned yesterday.")!
-  const seen = new Set(extracted.map((c) => normalize(c.text)));
-  for (const s of split.uncheckable) {
-    const clean = stripUrls(s);
-    if (!seen.has(normalize(clean)) && isSubstantiveUncheckableSentence(clean)) {
-      seen.add(normalize(clean));
-      extracted.push({ id: `su-${extracted.length + 1}`, text: clean, context: "" });
+  let extracted: { id: string; text: string; context: string }[] = [];
+  let nonClaimCount = 0;
+
+  if (hasSource) {
+    // R11 Problem 1: when a source is pasted, preserve body sentence order and NEVER drop <25-char or non-numeric statements!
+    const allSentences = splitSentences(bodyForClaims);
+    const seen = new Set<string>();
+    for (let i = 0; i < allSentences.length; i += 1) {
+      const clean = stripUrls(allSentences[i]);
+      if (!clean) continue;
+      if (isSourceBackedNonClaim(clean)) {
+        nonClaimCount += 1;
+        continue;
+      }
+      const key = normalize(clean);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      extracted.push({ id: `s-${extracted.length + 1}`, text: clean, context: "" });
     }
-  }
-  for (const s of splitSentences(bodyForClaims)) {
-    const clean = stripUrls(s);
-    if (!seen.has(normalize(clean)) && (MATERIAL_EVENT_RE.test(clean) || isSubstantiveUncheckableSentence(clean))) {
-      if (!REDACTED_TOKEN_RE.test(clean) && !isBenignNonClaimLine(clean)) {
+  } else {
+    // No source pasted: keep existing substantive-assertion filter so casual/order-ID emails stay CLEAR.
+    const split = splitAnswerOffline(bodyForClaims, 25);
+    extracted = split.claims
+      .filter((c) => !isBenignNonClaimLine(c.text) && !REDACTED_TOKEN_RE.test(c.text))
+      .map((c) => ({ id: c.id, text: c.text, context: c.context }));
+    const seen = new Set(extracted.map((c) => normalize(c.text)));
+    for (const s of split.uncheckable) {
+      const clean = stripUrls(s);
+      if (!seen.has(normalize(clean)) && isSubstantiveUncheckableSentence(clean)) {
         seen.add(normalize(clean));
-        extracted.push({ id: `ss-${extracted.length + 1}`, text: clean, context: "" });
+        extracted.push({ id: `su-${extracted.length + 1}`, text: clean, context: "" });
+      }
+    }
+    for (const s of splitSentences(bodyForClaims)) {
+      const clean = stripUrls(s);
+      if (!seen.has(normalize(clean)) && (MATERIAL_EVENT_RE.test(clean) || isSubstantiveUncheckableSentence(clean))) {
+        if (!REDACTED_TOKEN_RE.test(clean) && !isBenignNonClaimLine(clean)) {
+          seen.add(normalize(clean));
+          extracted.push({ id: `ss-${extracted.length + 1}`, text: clean, context: "" });
+        }
       }
     }
   }
 
-  const claimItems: EmailClaimCheckItem[] = [];
+  let claimItems: EmailClaimCheckItem[] = [];
   let supportedCount = 0;
   let contradictedCount = 0;
   let unverifiedCount = 0;
   let disagreementCount = 0;
   let failedCount = 0;
   let skippedCount = 0;
+  let timedOutCount = 0;
+  let bedrockCalls = 0;
   let usedAi = false;
   let limited = "";
   let aiFailed = false;
 
-  if (extracted.length > 0 && safeSource.length < 20) {
-    // Repro C + non-numeric material claims with NO source -> REVIEW ("Needs your eyes"), NEVER silent CLEAR.
+  if (hasSource && extracted.length === 0) {
+    // Check if there is any non-greeting, non-question text left in the body; if so, NEVER emit green CLEAR.
+    const nonGreetingLeft = splitSentences(bodyForClaims).filter((s) => {
+      const clean = stripUrls(s);
+      return clean && !isPureGreetingOrSignoff(clean) && !clean.endsWith("?") && !REDACTED_TOKEN_RE.test(clean);
+    });
+    if (nonGreetingLeft.length > 0) {
+      findings.push({
+        id: "em-no-claims-checked",
+        workflow: "email",
+        ruleId: "EMAIL_NO_CLAIMS_CHECKED",
+        severity: "warn",
+        title: "Nothing here was checked against your source",
+        evidence: nonGreetingLeft[0].slice(0, 120),
+        explanation: "A source excerpt was provided, but no statements were checked automatically. Review the email manually before sending.",
+        suggestedFix: "Confirm the wording matches your source directly before approving.",
+        autoFixable: false,
+        fieldPath: "body",
+      });
+    }
+  } else if (extracted.length > 0 && !hasSource) {
     for (const c of extracted) {
       unverifiedCount += 1;
       claimItems.push({
@@ -231,184 +388,341 @@ export async function evaluateEmailWithVerification(
       autoFixable: false,
       fieldPath: "sourceFacts",
     });
-  } else if (extracted.length > 0 && safeSource.length >= 20) {
+  } else if (extracted.length > 0 && hasSource) {
     const toVerify = extracted.slice(0, MAX_SERVER_CLAIMS);
     const skipped = extracted.slice(MAX_SERVER_CLAIMS);
 
-    for (const c of toVerify) {
-      try {
-        const vr = await verifier(c.text, c.context, safeSource, allowance);
-        if (vr.mode === "ai") usedAi = true;
-        if (vr.limited) limited = vr.limited;
-        if (vr.aiFailed) aiFailed = true;
-        if (vr.checks?.judgesAgree === false) disagreementCount += 1;
+    // R11 Problem 3: concurrency pool = 4 with whole-request AbortController timeout (default 8s), preserving exact body order.
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const outcomes = new Array<{
+      item: EmailClaimCheckItem;
+      extraFinding?: Finding;
+      usedAi?: boolean;
+      limited?: string;
+      aiFailed?: boolean;
+      timedOut?: boolean;
+      disagree?: boolean;
+      callsCount?: number;
+      statusBucket: "supported" | "contradicted" | "unverified" | "failed";
+    }>(toVerify.length);
 
-        const isHardNonFigure =
-          vr.verdict === "contradicted" &&
-          /unit doesn't|says the opposite|quoted words|went up|went down|stayed the same/i.test(vr.explanation);
+    let nextIdx = 0;
+    const runWorker = async () => {
+      while (true) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        if (idx >= toVerify.length) return;
+        const c = toVerify[idx];
 
-        // Exact verbatim/contained sentence match (adv-b06, em-b03)
-        const verbatimQuote = isVerbatimSupportedInSource(c.text, safeSource);
-        if (verbatimQuote && !isHardNonFigure && vr.verdict !== "contradicted" && vr.checks?.judgesAgree !== false) {
-          supportedCount += 1;
-          claimItems.push({
-            id: c.id,
-            text: c.text,
-            status: "supported",
-            quote: verbatimQuote,
-            explanation: "Matches the source sentence directly.",
-            judgesAgree: vr.checks?.judgesAgree ?? null,
-            mode: vr.mode,
-          });
+        if (ctrl.signal.aborted) {
+          outcomes[idx] = {
+            statusBucket: "failed",
+            aiFailed: true,
+            timedOut: true,
+            item: {
+              id: c.id,
+              text: c.text,
+              status: "failed",
+              quote: "",
+              explanation: "Verification timed out before checking this statement; review manually.",
+              judgesAgree: null,
+              mode: "none",
+            },
+          };
           continue;
         }
 
-        // Strict structured clause check against single source sentences (prevents share<->growth or qualifier swaps)
-        const subClauses = splitCompoundClauses(c.text);
-        const clauseEvals = subClauses.map((sc) => evaluateClauseAgainstSource(sc, safeSource));
-        const hasStructured = clauseEvals.some((ev) => ev.status !== "unknown");
-        const contraClause = clauseEvals.find((ev) => ev.status === "contradicted");
-        const mismatchClause = clauseEvals.find((ev) => ev.status === "mismatch");
-        const allStructuredSupported = hasStructured && clauseEvals.every((ev) => ev.status === "supported");
+        try {
+          const vr = await verifier(c.text, c.context, safeSource, allowance, {
+            abortSignal: ctrl.signal,
+            consumeBudget,
+          });
+          const callsCount =
+            (vr.calls?.judge ?? 0) +
+            (vr.calls?.audit ?? 0) +
+            (vr.calls?.fixRecheck ?? 0) +
+            (vr.calls?.guardrail ?? 0);
+          const timedOutHere = Boolean(ctrl.signal.aborted && vr.aiFailed);
 
-        if (isHardNonFigure) {
-          contradictedCount += 1;
-          claimItems.push({
-            id: c.id,
-            text: c.text,
-            status: "contradicted",
-            quote: vr.quote && vr.quoteFound ? vr.quote : "",
-            explanation: vr.explanation,
-            judgesAgree: vr.checks?.judgesAgree ?? null,
-            mode: vr.mode,
-          });
-          if (!findings.some((f) => f.ruleId === "EMAIL_SOURCE_FACT_CONTRADICTION" && f.explanation.includes(c.text))) {
-            findings.push({
-              id: `em-fact-srv-${contradictedCount}`,
-              workflow: "email",
-              ruleId: "EMAIL_SOURCE_FACT_CONTRADICTION",
-              severity: "block",
-              title: "Email claim contradicts the provided source",
-              evidence: vr.quote && vr.quoteFound ? redactSensitiveText(vr.quote).redacted : redactSensitiveText(c.text).redacted,
-              explanation: `Draft states "${redactSensitiveText(c.text).redacted}" — ${redactSensitiveText(vr.explanation).redacted}`,
-              suggestedFix: "Review the source quote and correct the claim before sending.",
-              autoFixable: false,
-              fieldPath: "body",
-            });
+          const isHardNonFigure =
+            vr.verdict === "contradicted" &&
+            vr.mode === "offline" &&
+            /unit doesn't|says the opposite|quoted words|went up|went down|stayed the same/i.test(vr.explanation);
+
+          const verbatimQuote = isVerbatimSupportedInSource(c.text, safeSource);
+          const subClauses = splitCompoundClauses(c.text);
+          const clauseEvals = subClauses.map((sc) => evaluateClauseAgainstSource(sc, safeSource));
+          const hasStructured = clauseEvals.some((ev) => ev.status !== "unknown");
+          const contraClause = clauseEvals.find((ev) => ev.status === "contradicted");
+          const mismatchClause = clauseEvals.find((ev) => ev.status === "mismatch");
+          const hardClauseMismatch = clauseEvals.some((ev) => ev.status === "mismatch" && ev.hardRuleMismatch !== false);
+          const allStructuredSupported = hasStructured && clauseEvals.every((ev) => ev.status === "supported");
+          const nonNumHard = hasNonNumericHardMismatch(c.text, safeSource);
+          const hardMismatch = hardClauseMismatch || nonNumHard;
+
+          const baseMeta = {
+            usedAi: vr.mode === "ai",
+            limited: vr.limited || "",
+            aiFailed: Boolean(vr.aiFailed),
+            timedOut: timedOutHere,
+            disagree: vr.checks?.judgesAgree === false,
+            callsCount,
+          };
+
+          if (verbatimQuote && !isHardNonFigure && vr.verdict !== "contradicted" && vr.checks?.judgesAgree !== false && !nonNumHard) {
+            outcomes[idx] = {
+              ...baseMeta,
+              statusBucket: "supported",
+              item: {
+                id: c.id,
+                text: c.text,
+                status: "supported",
+                quote: verbatimQuote,
+                explanation: "Matches the source sentence directly.",
+                judgesAgree: vr.checks?.judgesAgree ?? null,
+                mode: vr.mode,
+              },
+            };
+            continue;
           }
-        } else if (contraClause) {
-          contradictedCount += 1;
-          claimItems.push({
-            id: c.id,
-            text: c.text,
-            status: "contradicted",
-            quote: contraClause.quote,
-            explanation: contraClause.reason || vr.explanation,
-            judgesAgree: vr.checks?.judgesAgree ?? null,
-            mode: vr.mode,
-            closestSourceHint: contraClause.closestHint,
-          });
-          if (!findings.some((f) => f.ruleId === "EMAIL_SOURCE_FACT_CONTRADICTION" && f.explanation.includes(c.text))) {
-            findings.push({
-              id: `em-fact-srv-${contradictedCount}`,
-              workflow: "email",
-              ruleId: "EMAIL_SOURCE_FACT_CONTRADICTION",
-              severity: "block",
-              title: "Email claim contradicts the provided source",
-              evidence: redactSensitiveText(contraClause.quote || c.text).redacted,
-              explanation: `Draft states "${redactSensitiveText(c.text).redacted}" — ${redactSensitiveText(contraClause.reason || vr.explanation).redacted}`,
-              suggestedFix: "Review the source quote and correct the figure before sending.",
-              autoFixable: false,
-              fieldPath: "body",
-            });
+
+          if (isHardNonFigure) {
+            outcomes[idx] = {
+              ...baseMeta,
+              statusBucket: "contradicted",
+              item: {
+                id: c.id,
+                text: c.text,
+                status: "contradicted",
+                quote: vr.quote && vr.quoteFound ? vr.quote : "",
+                explanation: vr.explanation,
+                judgesAgree: vr.checks?.judgesAgree ?? null,
+                mode: vr.mode,
+              },
+              extraFinding: {
+                id: `em-fact-srv-${idx + 1}`,
+                workflow: "email",
+                ruleId: "EMAIL_SOURCE_FACT_CONTRADICTION",
+                severity: "block",
+                title: "Email claim contradicts the provided source",
+                evidence: vr.quote && vr.quoteFound ? redactSensitiveText(vr.quote).redacted : redactSensitiveText(c.text).redacted,
+                explanation: `Draft states "${redactSensitiveText(c.text).redacted}" — ${redactSensitiveText(vr.explanation).redacted}`,
+                suggestedFix: "Review the source quote and correct the claim before sending.",
+                autoFixable: false,
+                fieldPath: "body",
+              },
+            };
+          } else if (contraClause) {
+            outcomes[idx] = {
+              ...baseMeta,
+              statusBucket: "contradicted",
+              item: {
+                id: c.id,
+                text: c.text,
+                status: "contradicted",
+                quote: contraClause.quote,
+                explanation: contraClause.reason || vr.explanation,
+                judgesAgree: vr.checks?.judgesAgree ?? null,
+                mode: vr.mode,
+                closestSourceHint: contraClause.closestHint,
+              },
+              extraFinding: {
+                id: `em-fact-srv-${idx + 1}`,
+                workflow: "email",
+                ruleId: "EMAIL_SOURCE_FACT_CONTRADICTION",
+                severity: "block",
+                title: "Email claim contradicts the provided source",
+                evidence: redactSensitiveText(contraClause.quote || c.text).redacted,
+                explanation: `Draft states "${redactSensitiveText(c.text).redacted}" — ${redactSensitiveText(contraClause.reason || vr.explanation).redacted}`,
+                suggestedFix: "Review the source quote and correct the figure before sending.",
+                autoFixable: false,
+                fieldPath: "body",
+              },
+            };
+          } else if (vr.verdict === "contradicted" && vr.mode === "ai") {
+            // R11 Problem 2: AI-only contradiction requires audit confirmation for HOLD; otherwise REVIEW!
+            if (vr.checks?.auditContradicted === false) {
+              outcomes[idx] = {
+                ...baseMeta,
+                statusBucket: "unverified",
+                item: {
+                  id: c.id,
+                  text: c.text,
+                  status: "not_found",
+                  quote: vr.quote && vr.quoteFound ? vr.quote : "",
+                  explanation: `Bedrock flagged a possible mismatch, not confirmed by the second check — please confirm against the source.`,
+                  judgesAgree: vr.checks?.judgesAgree ?? null,
+                  mode: vr.mode,
+                },
+              };
+            } else {
+              outcomes[idx] = {
+                ...baseMeta,
+                statusBucket: "contradicted",
+                item: {
+                  id: c.id,
+                  text: c.text,
+                  status: "contradicted",
+                  quote: vr.quote && vr.quoteFound ? vr.quote : "",
+                  explanation: vr.explanation,
+                  judgesAgree: vr.checks?.judgesAgree ?? null,
+                  mode: vr.mode,
+                },
+                extraFinding: {
+                  id: `em-fact-srv-${idx + 1}`,
+                  workflow: "email",
+                  ruleId: "EMAIL_SOURCE_FACT_CONTRADICTION",
+                  severity: "block",
+                  title: "Email claim contradicts the provided source",
+                  evidence: vr.quote && vr.quoteFound ? redactSensitiveText(vr.quote).redacted : redactSensitiveText(c.text).redacted,
+                  explanation: `Draft states "${redactSensitiveText(c.text).redacted}" — ${redactSensitiveText(vr.explanation).redacted}`,
+                  suggestedFix: "Review the source quote and correct the claim before sending.",
+                  autoFixable: false,
+                  fieldPath: "body",
+                },
+              };
+            }
+          } else if (vr.mode === "ai" && vr.verdict === "supported" && vr.quoteFound && vr.checks?.auditPassed === true && vr.checks?.judgesAgree !== false && !hardMismatch) {
+            // R11 Problem 2: Verified AI consensus (exact quote + passed audit + no hard mismatch) -> supported!
+            outcomes[idx] = {
+              ...baseMeta,
+              statusBucket: "supported",
+              item: {
+                id: c.id,
+                text: c.text,
+                status: "supported",
+                quote: vr.quote,
+                explanation: vr.explanation || "Verified against the source quote by Bedrock and second-check audit.",
+                judgesAgree: vr.checks?.judgesAgree ?? true,
+                mode: vr.mode,
+              },
+            };
+          } else if (vr.mode === "ai" && vr.verdict === "supported" && vr.quoteFound && hardMismatch) {
+            // Hard rule mismatch (period, direction, role, qualifier, negation): AI cannot overturn -> REVIEW with exact phrasing!
+            outcomes[idx] = {
+              ...baseMeta,
+              statusBucket: "unverified",
+              item: {
+                id: c.id,
+                text: c.text,
+                status: "not_found",
+                quote: vr.quote,
+                explanation: "Bedrock found support for this in your source. The wording differs, so please confirm.",
+                judgesAgree: vr.checks?.judgesAgree ?? null,
+                mode: vr.mode,
+                closestSourceHint: mismatchClause?.closestHint,
+              },
+            };
+          } else if (mismatchClause) {
+            outcomes[idx] = {
+              ...baseMeta,
+              statusBucket: "unverified",
+              item: {
+                id: c.id,
+                text: c.text,
+                status: "not_found",
+                quote: mismatchClause.quote,
+                explanation: mismatchClause.reason || "This metric, qualifier, or relation could not be matched exactly in your source.",
+                judgesAgree: vr.checks?.judgesAgree ?? null,
+                mode: vr.mode,
+                closestSourceHint: mismatchClause.closestHint,
+              },
+            };
+          } else if (vr.checks?.judgesAgree === false) {
+            outcomes[idx] = {
+              ...baseMeta,
+              statusBucket: "unverified",
+              item: {
+                id: c.id,
+                text: c.text,
+                status: "not_found",
+                quote: vr.quote && vr.quoteFound ? vr.quote : "",
+                explanation: vr.explanation || "AI and built-in rules disagreed on this claim.",
+                judgesAgree: false,
+                mode: vr.mode,
+              },
+            };
+          } else if (allStructuredSupported || (vr.verdict === "supported" && vr.quoteFound && !hasStructured && vr.mode === "offline")) {
+            const quote = allStructuredSupported
+              ? [...new Set(clauseEvals.map((ev) => ev.quote).filter(Boolean))].join(" ")
+              : vr.quote;
+            outcomes[idx] = {
+              ...baseMeta,
+              statusBucket: "supported",
+              item: {
+                id: c.id,
+                text: c.text,
+                status: "supported",
+                quote,
+                explanation: allStructuredSupported ? "Every figure, metric, relation, and period matches the source sentence." : vr.explanation,
+                judgesAgree: vr.checks?.judgesAgree ?? null,
+                mode: vr.mode,
+              },
+            };
+          } else {
+            outcomes[idx] = {
+              ...baseMeta,
+              statusBucket: "unverified",
+              item: {
+                id: c.id,
+                text: c.text,
+                status: "not_found",
+                quote: vr.quote && vr.quoteFound ? vr.quote : "",
+                explanation: vr.explanation,
+                judgesAgree: vr.checks?.judgesAgree ?? null,
+                mode: vr.mode,
+                closestSourceHint: clauseEvals.find((ev) => ev.closestHint)?.closestHint,
+              },
+            };
           }
-        } else if (vr.verdict === "contradicted" && vr.mode === "ai") {
-          contradictedCount += 1;
-          claimItems.push({
-            id: c.id,
-            text: c.text,
-            status: "contradicted",
-            quote: vr.quote && vr.quoteFound ? vr.quote : "",
-            explanation: vr.explanation,
-            judgesAgree: vr.checks?.judgesAgree ?? null,
-            mode: vr.mode,
-          });
-          if (!findings.some((f) => f.ruleId === "EMAIL_SOURCE_FACT_CONTRADICTION" && f.explanation.includes(c.text))) {
-            findings.push({
-              id: `em-fact-srv-${contradictedCount}`,
-              workflow: "email",
-              ruleId: "EMAIL_SOURCE_FACT_CONTRADICTION",
-              severity: "block",
-              title: "Email claim contradicts the provided source",
-              evidence: vr.quote && vr.quoteFound ? redactSensitiveText(vr.quote).redacted : redactSensitiveText(c.text).redacted,
-              explanation: `Draft states "${redactSensitiveText(c.text).redacted}" — ${redactSensitiveText(vr.explanation).redacted}`,
-              suggestedFix: "Review the source quote and correct the claim before sending.",
-              autoFixable: false,
-              fieldPath: "body",
-            });
-          }
-        } else if (mismatchClause) {
-          unverifiedCount += 1;
-          claimItems.push({
-            id: c.id,
-            text: c.text,
-            status: "not_found",
-            quote: mismatchClause.quote,
-            explanation: mismatchClause.reason || "This metric, qualifier, or relation could not be matched exactly in your source.",
-            judgesAgree: vr.checks?.judgesAgree ?? null,
-            mode: vr.mode,
-            closestSourceHint: mismatchClause.closestHint,
-          });
-        } else if (vr.checks?.judgesAgree === false) {
-          unverifiedCount += 1;
-          claimItems.push({
-            id: c.id,
-            text: c.text,
-            status: "not_found",
-            quote: vr.quote && vr.quoteFound ? vr.quote : "",
-            explanation: vr.explanation || "AI and built-in rules disagreed on this claim.",
-            judgesAgree: false,
-            mode: vr.mode,
-          });
-        } else if (allStructuredSupported || (vr.verdict === "supported" && vr.quoteFound && !hasStructured)) {
-          supportedCount += 1;
-          const quote = allStructuredSupported
-            ? [...new Set(clauseEvals.map((ev) => ev.quote).filter(Boolean))].join(" ")
-            : vr.quote;
-          claimItems.push({
-            id: c.id,
-            text: c.text,
-            status: "supported",
-            quote,
-            explanation: allStructuredSupported ? "Every figure, metric, relation, and period matches the source sentence." : vr.explanation,
-            judgesAgree: vr.checks?.judgesAgree ?? null,
-            mode: vr.mode,
-          });
-        } else {
-          unverifiedCount += 1;
-          claimItems.push({
-            id: c.id,
-            text: c.text,
-            status: "not_found",
-            quote: vr.quote && vr.quoteFound ? vr.quote : "",
-            explanation: vr.explanation,
-            judgesAgree: vr.checks?.judgesAgree ?? null,
-            mode: vr.mode,
-            closestSourceHint: clauseEvals.find((ev) => ev.closestHint)?.closestHint,
-          });
+        } catch {
+          outcomes[idx] = {
+            statusBucket: "failed",
+            aiFailed: true,
+            timedOut: ctrl.signal.aborted,
+            item: {
+              id: c.id,
+              text: c.text,
+              status: "failed",
+              quote: "",
+              explanation: ctrl.signal.aborted
+                ? "Verification timed out while checking this statement; review manually."
+                : "Claim check failed due to a temporary error; verify this sentence manually.",
+              judgesAgree: null,
+              mode: "none",
+            },
+          };
         }
-      } catch {
-        failedCount += 1;
-        aiFailed = true;
-        claimItems.push({
-          id: c.id,
-          text: c.text,
-          status: "failed",
-          quote: "",
-          explanation: "Claim check failed due to a temporary error; verify this sentence manually.",
-          judgesAgree: null,
-          mode: "none",
-        });
+      }
+    };
+
+    try {
+      const workerCount = Math.min(MAX_CONCURRENCY, toVerify.length);
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    } finally {
+      clearTimeout(timer);
+    }
+
+    // Aggregate in exact body sentence order.
+    for (const out of outcomes) {
+      claimItems.push(out.item);
+      if (out.statusBucket === "supported") supportedCount += 1;
+      else if (out.statusBucket === "contradicted") contradictedCount += 1;
+      else if (out.statusBucket === "failed") failedCount += 1;
+      else unverifiedCount += 1;
+      if (out.usedAi) usedAi = true;
+      if (out.limited) limited = out.limited;
+      if (out.aiFailed) aiFailed = true;
+      if (out.timedOut) timedOutCount += 1;
+      if (out.disagree) disagreementCount += 1;
+      bedrockCalls += out.callsCount ?? 0;
+      if (
+        out.extraFinding &&
+        !findings.some((f) => f.ruleId === "EMAIL_SOURCE_FACT_CONTRADICTION" && f.explanation.includes(out.item.text))
+      ) {
+        findings.push(out.extraFinding);
       }
     }
 
@@ -425,7 +739,6 @@ export async function evaluateEmailWithVerification(
       });
     }
 
-    // Repro B2: AI↔rules disagreement without contradiction -> REVIEW.
     if (disagreementCount > 0 && contradictedCount === 0) {
       findings.push({
         id: "em-ai-disagree",
@@ -441,17 +754,20 @@ export async function evaluateEmailWithVerification(
       });
     }
 
-    // AI failure / rate-limit partial check fail-safe: NEVER silently return CLEAR!
-    if (aiFailed || limited) {
+    if (aiFailed || limited || timedOutCount > 0) {
       findings.push({
         id: "em-ai-incomplete",
         workflow: "email",
         ruleId: "EMAIL_AI_CHECK_INCOMPLETE",
         severity: "warn",
-        title: limited ? "AI check limit reached — rules-only fallback used" : "AI check did not complete — review required",
-        evidence: limited ? `limit=${limited}` : "aiFailed=true",
-        explanation: "An enabled AI check failed or hit a usage limit, so this draft fell back to deterministic rules and needs your review.",
-        suggestedFix: "Compare the source quote manually or retry later.",
+        title: limited
+          ? "AI call limit reached — rules-only fallback used"
+          : timedOutCount > 0
+            ? `AI check timed out on ${timedOutCount} statement${timedOutCount === 1 ? "" : "s"} — review required`
+            : "AI check did not complete — review required",
+        evidence: limited ? `limit=${limited}` : timedOutCount > 0 ? `timedOut=${timedOutCount}` : "aiFailed=true",
+        explanation: "An enabled AI check failed, timed out, or hit its per-call budget, so this draft needs your review.",
+        suggestedFix: "Compare the source quote manually or retry shortly.",
         autoFixable: false,
         fieldPath: "body",
       });
@@ -496,10 +812,13 @@ export async function evaluateEmailWithVerification(
         ? "partial"
         : "rules";
 
+  const uncheckedCount = unverifiedCount + failedCount + skippedCount;
+  const checkedClaims = Math.max(0, Math.min(extracted.length, hasSource ? MAX_SERVER_CLAIMS : 0) - failedCount);
+
   const factCheck: EmailFactCheckSummary = {
     mode,
     totalClaims: extracted.length,
-    checkedClaims: Math.max(0, Math.min(extracted.length, safeSource.length >= 20 ? MAX_SERVER_CLAIMS : 0) - failedCount),
+    checkedClaims,
     supportedCount,
     contradictedCount,
     unverifiedCount,
@@ -508,6 +827,10 @@ export async function evaluateEmailWithVerification(
     skippedCount,
     limited,
     aiFailed,
+    nonClaimCount,
+    uncheckedCount,
+    timedOutCount,
+    bedrockCalls,
     claims: claimItems,
   };
 

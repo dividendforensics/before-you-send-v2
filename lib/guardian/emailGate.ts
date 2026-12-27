@@ -464,10 +464,14 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
     const safeSource = redactSensitiveText(input.sourceFacts).redacted;
     const claims = splitOffline(fixedBody);
     const seenTexts = new Set(claims.map((c) => c.text));
+    const subjectCheckable =
+      /\d/.test(fixedSubject) ||
+      /["“][^"”]{4,}["”]/.test(fixedSubject) ||
+      /\b(?:is|are|was|were|has|have|had|will|can|cannot|grew|fell|rose|dropped|increased|decreased|cut|covers?|applies?|runs?|stays?|leads?|includes?|excludes?|met|failed|resigned|acquired|launched|shipped)\b/i.test(
+        fixedSubject,
+      );
     const candidates = [
-      ...(fixedSubject.trim().length >= 25 || /[\d"“'‘]/.test(fixedSubject)
-        ? [{ target: "subject" as const, text: fixedSubject }]
-        : []),
+      ...(subjectCheckable ? [{ target: "subject" as const, text: fixedSubject }] : []),
       ...claims.map((c) => ({ target: "body" as const, text: c.text })),
       ...splitSentences(fixedBody)
         .filter((s) => !seenTexts.has(s))

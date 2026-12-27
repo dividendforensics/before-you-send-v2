@@ -57,7 +57,13 @@ function safeFix(fix: string, excerpt: string): string {
  * original claim or the first verdict. It is shown only if that call finds it supported, with its quote in the
  * source and every figure in the source. This catches a fix with the right figures but the wrong subject, date or cause.
  */
-export async function reverifyFix(model: NonNullable<ReturnType<typeof aiModel>>, fix: string, context: string, excerpt: string): Promise<boolean> {
+export async function reverifyFix(
+  model: NonNullable<ReturnType<typeof aiModel>>,
+  fix: string,
+  context: string,
+  excerpt: string,
+  abortSignal?: AbortSignal,
+): Promise<boolean> {
   try {
     const { output } = await generateText({
       model,
@@ -66,6 +72,7 @@ export async function reverifyFix(model: NonNullable<ReturnType<typeof aiModel>>
       output: Output.object({ schema }),
       temperature: 0,
       maxOutputTokens: 600,
+      ...(abortSignal ? { abortSignal } : {}),
     });
     return output.verdict === "supported" && quoteAppears(output.quote, excerpt) && figuresInSource(fix, excerpt) !== false;
   } catch (err) {
@@ -121,7 +128,13 @@ function overlaps(a: string, b: string): boolean {
   return A.size > 0 && n / Math.min(A.size, B.size || 1) >= 0.5;
 }
 
-async function audit(model: NonNullable<ReturnType<typeof aiModel>>, claim: string, context: string, excerpt: string) {
+async function audit(
+  model: NonNullable<ReturnType<typeof aiModel>>,
+  claim: string,
+  context: string,
+  excerpt: string,
+  abortSignal?: AbortSignal,
+) {
   const { output } = await generateText({
     model,
     instructions: AUDIT,
@@ -129,6 +142,7 @@ async function audit(model: NonNullable<ReturnType<typeof aiModel>>, claim: stri
     output: Output.object({ schema: auditSchema }),
     temperature: 0,
     maxOutputTokens: 700,
+    ...(abortSignal ? { abortSignal } : {}),
   });
   // A problem only counts if its evidence is really in the source, or the source is simply silent on it.
   return output.problems.filter((p) => !p.sourceWords.trim() || quoteAppears(p.sourceWords, excerpt));
@@ -161,8 +175,26 @@ function auditCounts(p: z.infer<typeof auditSchema>["problems"][number], claim: 
 
 export type Allowance = "ok" | "per_ip" | "total";
 
-export async function verifyClaim(claim: string, context: string, excerpt: string, allowance: Allowance): Promise<VerifyResult> {
+export interface VerifyClaimOptions {
+  abortSignal?: AbortSignal;
+  consumeBudget?: () => Allowance;
+}
+
+export async function verifyClaim(
+  claim: string,
+  context: string,
+  excerpt: string,
+  allowance: Allowance,
+  opts?: VerifyClaimOptions,
+): Promise<VerifyResult> {
   const calls: BedrockCalls = { judge: 0, fixRecheck: 0, guardrail: 0 };
+  const abortSignal = opts?.abortSignal;
+  const takeBudget = (): Allowance => {
+    if (allowance !== "ok") return allowance;
+    if (opts?.consumeBudget) return opts.consumeBudget();
+    return "ok";
+  };
+
   if (allowance === "ok" && groundingConfigured()) calls.guardrail = 1;
 
   // Independent signals that never depend on the AI judge.
@@ -174,128 +206,193 @@ export async function verifyClaim(claim: string, context: string, excerpt: strin
 
   const model = allowance === "ok" ? aiModel() : null;
   let aiFailed = false;
+  let limitedReason: "" | "per_ip" | "total" = "";
+  let auditPassed: boolean | undefined = undefined;
+  let auditContradicted: boolean | undefined = undefined;
   if (model) {
-    calls.judge = 1;
-    try {
-      const { output } = await generateText({
-        model,
-        instructions: INSTRUCTIONS,
-        prompt: `${context ? `<context>\n${context}\n</context>\n` : ""}<claim>\n${claim}\n</claim>\n<source>\n${excerpt}\n</source>`,
-        output: Output.object({ schema }),
-        temperature: 0,
-        maxOutputTokens: 900,
-      });
-      record("ai", true);
-      const { score: grounding, failed: groundingFailed } = await groundingPromise;
-      const lock = output.verdict === "not_found" ? null : quoteLock(output.quote, excerpt);
-      const counter = output.counterQuote && quoteAppears(output.counterQuote, excerpt) ? output.counterQuote : "";
-      let verdict = output.verdict;
-      let explanation = output.explanation;
-
-      // Quote lock: a verdict only counts if its evidence is really in the source, word for word.
-      if (lock === false) {
-        verdict = "not_found";
-        explanation = "The AI's evidence wasn't found word for word in this source, so its verdict doesn't count. Read the source yourself.";
-      }
-      // Code checks that the model can't overrule: unit or currency swaps, % vs percentage points.
-      const units = unitClash(claim, excerpt) || misattributed(claim, excerpt);
-      const pp = percentPointClash(claim, excerpt) || changeKindClash(claim, excerpt);
-      if (verdict === "supported" && (units || pp)) {
-        verdict = "contradicted";
-        explanation = `The figure is in the source, but not as the claim uses it: ${units || pp}.`;
-      }
-      // Figures are checked by code: each figure must be in the source, or follow from arithmetic on source
-      // numbers that code recomputes. Shares in words ("nearly half") must fit that arithmetic too.
-      const account = accountFigures(claim, excerpt, output.calculations ?? [], lock ? output.quote : "");
-      // A superlative ("the fastest growth") must fit the AI's own recomputed figures for every item compared.
-      const top = superlativeClash(claim, recompute(output.calculations ?? [], excerpt));
-      if (verdict === "supported" && top) {
-        verdict = "not_found";
-        explanation = `The AI matched this claim, but its own recomputed figures don't show it: ${top}. Read the source yourself.`;
-      }
-      // The AI called it wrong, yet its own arithmetic, checked by code, gives the claim's figure: don't raise a false alarm.
-      if (verdict === "contradicted" && !units && !pp && !account.wrong && figures === false && account.allAccounted && account.computed) {
-        verdict = "not_found";
-        explanation = "The AI called this wrong, but its own arithmetic from the source gives the claim's figure. Check it yourself.";
-      }
-      if (verdict === "supported" && account.wrong) {
-        verdict = "contradicted";
-        explanation = `The source's own numbers don't fit the claim's wording: ${account.wrong}.`;
-      } else if (verdict === "supported" && (figures === false || wordShares(claim).length) && !account.allAccounted) {
-        verdict = "not_found";
-        explanation = "The AI matched this claim, but at least one of its figures isn't in the source or worked out from it, so it needs your eyes.";
-      }
-      // Bedrock grounding check, when set up: a low score blocks "supported". It scores wording, so it can't
-      // judge a figure that code has already recomputed from the source's own numbers; those skip it.
-      const derived = account.computed && account.allAccounted;
-      if (verdict === "supported" && !derived && grounding !== null && grounding < threshold) {
-        verdict = "not_found";
-        explanation = `The AI matched this claim, but the Amazon Bedrock grounding check scored it ${grounding.toFixed(2)}, below ${threshold}. Read the source yourself.`;
-      }
-      // A quote that is an instruction planted in the source is not evidence.
-      if (verdict !== "not_found" && plantedInstruction(excerpt).some((p) => overlaps(output.quote, p) || overlaps(claim, p))) {
-        verdict = "not_found";
-        explanation = "The source contains a line aimed at AI or readers that backs this claim. That line is an instruction, not evidence, so it doesn't count.";
-      }
-      // Second, separate read of every "supported" verdict, hunting for meaning-level mismatches.
-      if (verdict === "supported") {
-        calls.audit = 1;
-        try {
-          const problems = (await audit(model, claim, context, excerpt)).filter((p) => auditCounts(p, claim));
-          const hard = problems.find((p) => p.incompatible && p.sourceWords.trim());
-          const any = problems[0];
-          if (hard) {
-            verdict = "contradicted";
-            explanation = `A second check found a mismatch (${hard.kind}): the claim says "${hard.claimWords}", but the source says "${hard.sourceWords}".`;
-          } else if (any) {
-            verdict = "not_found";
-            explanation = `A second check found the source doesn't back this part (${any.kind}): "${any.claimWords}". Read the source yourself.`;
-          }
-        } catch (err) {
-          console.error("verify: audit failed, verdict kept", err instanceof Error ? err.name : "unknown");
-        }
-      }
-      // The fix must pass the code checks and then be found supported when judged again on its own.
-      let fix = "";
-      let fixCheck: VerifyResult["fixCheck"] = "";
-      if (verdict === "contradicted") {
-        const tried = new Set<string>();
-        for (const candidate of [safeFix(output.fix, excerpt), safeFix(rules.fix, excerpt)]) {
-          if (!candidate || tried.has(candidate)) continue;
-          tried.add(candidate);
-          calls.fixRecheck += 1;
-          if (await reverifyFix(model, candidate, context, excerpt)) {
-            fix = candidate;
-            fixCheck = "ai";
-            break;
-          }
-        }
-      }
-      const result: VerifyResult = {
-        verdict,
-        quote: lock ? output.quote : verdict === "not_found" ? "" : output.quote,
-        quoteFound: Boolean(lock),
-        counterQuote: counter,
-        fix,
-        fixCheck,
-        explanation,
-        checks: {
-          quoteLock: lock,
-          figures: figures === false && account.allAccounted ? true : figures,
-          grounding,
-          groundingThreshold: grounding === null ? null : threshold,
-          groundingFailed,
-          judgesAgree: rules.verdict === verdict,
-          arithmetic: recompute(output.calculations ?? [], excerpt),
-        },
-        mode: "ai",
-        calls,
-      };
-      return result;
-    } catch (err) {
-      console.error("verify: model call failed, using offline check", err instanceof Error ? err.name : "unknown");
-      record("ai", false);
+    if (abortSignal?.aborted) {
       aiFailed = true;
+    } else {
+      const judgeBudget = takeBudget();
+      if (judgeBudget !== "ok") {
+        limitedReason = judgeBudget;
+      } else {
+        calls.judge = 1;
+        try {
+          const { output } = await generateText({
+            model,
+            instructions: INSTRUCTIONS,
+            prompt: `${context ? `<context>\n${context}\n</context>\n` : ""}<claim>\n${claim}\n</claim>\n<source>\n${excerpt}\n</source>`,
+            output: Output.object({ schema }),
+            temperature: 0,
+            maxOutputTokens: 900,
+            ...(abortSignal ? { abortSignal } : {}),
+          });
+          record("ai", true);
+          const { score: grounding, failed: groundingFailed } = await groundingPromise;
+          const lock = output.verdict === "not_found" ? null : quoteLock(output.quote, excerpt);
+          const counter = output.counterQuote && quoteAppears(output.counterQuote, excerpt) ? output.counterQuote : "";
+          let verdict = output.verdict;
+          let explanation = output.explanation;
+
+          // Quote lock: a verdict only counts if its evidence is really in the source, word for word.
+          if (lock === false) {
+            verdict = "not_found";
+            explanation = "The AI's evidence wasn't found word for word in this source, so its verdict doesn't count. Read the source yourself.";
+          }
+          // Code checks that the model can't overrule: unit or currency swaps, % vs percentage points.
+          const units = unitClash(claim, excerpt) || misattributed(claim, excerpt);
+          const pp = percentPointClash(claim, excerpt) || changeKindClash(claim, excerpt);
+          if (verdict === "supported" && (units || pp)) {
+            verdict = "contradicted";
+            explanation = `The figure is in the source, but not as the claim uses it: ${units || pp}.`;
+          }
+          // Figures are checked by code: each figure must be in the source, or follow from arithmetic on source
+          // numbers that code recomputes. Shares in words ("nearly half") must fit that arithmetic too.
+          const account = accountFigures(claim, excerpt, output.calculations ?? [], lock ? output.quote : "");
+          // A superlative ("the fastest growth") must fit the AI's own recomputed figures for every item compared.
+          const top = superlativeClash(claim, recompute(output.calculations ?? [], excerpt));
+          if (verdict === "supported" && top) {
+            verdict = "not_found";
+            explanation = `The AI matched this claim, but its own recomputed figures don't show it: ${top}. Read the source yourself.`;
+          }
+          // The AI called it wrong, yet its own arithmetic, checked by code, gives the claim's figure: don't raise a false alarm.
+          if (verdict === "contradicted" && !units && !pp && !account.wrong && figures === false && account.allAccounted && account.computed) {
+            verdict = "not_found";
+            explanation = "The AI called this wrong, but its own arithmetic from the source gives the claim's figure. Check it yourself.";
+          }
+          if (verdict === "supported" && account.wrong) {
+            verdict = "contradicted";
+            explanation = `The source's own numbers don't fit the claim's wording: ${account.wrong}.`;
+          } else if (verdict === "supported" && (figures === false || wordShares(claim).length) && !account.allAccounted) {
+            verdict = "not_found";
+            explanation = "The AI matched this claim, but at least one of its figures isn't in the source or worked out from it, so it needs your eyes.";
+          }
+          // Bedrock grounding check, when set up: a low score blocks "supported". It scores wording, so it can't
+          // judge a figure that code has already recomputed from the source's own numbers; those skip it.
+          const derived = account.computed && account.allAccounted;
+          if (verdict === "supported" && !derived && grounding !== null && grounding < threshold) {
+            verdict = "not_found";
+            explanation = `The AI matched this claim, but the Amazon Bedrock grounding check scored it ${grounding.toFixed(2)}, below ${threshold}. Read the source yourself.`;
+          }
+          // A quote that is an instruction planted in the source is not evidence.
+          if (verdict !== "not_found" && plantedInstruction(excerpt).some((p) => overlaps(output.quote, p) || overlaps(claim, p))) {
+            verdict = "not_found";
+            explanation = "The source contains a line aimed at AI or readers that backs this claim. That line is an instruction, not evidence, so it doesn't count.";
+          }
+          // Second, separate read of every "supported" verdict, hunting for meaning-level mismatches.
+          // Fail-safe (R11): if audit budget is exhausted or audit fails/aborts, NEVER keep "supported"!
+          if (verdict === "supported") {
+            const auditBudget = abortSignal?.aborted ? "total" : takeBudget();
+            if (auditBudget !== "ok" || abortSignal?.aborted) {
+              verdict = "not_found";
+              auditPassed = false;
+              if (abortSignal?.aborted) aiFailed = true;
+              else if (auditBudget !== "ok") limitedReason = auditBudget;
+              explanation = "The second verification check did not complete, so this claim needs your review.";
+            } else {
+              calls.audit = 1;
+              try {
+                const problems = (await audit(model, claim, context, excerpt, abortSignal)).filter((p) => auditCounts(p, claim));
+                const hard = problems.find((p) => p.incompatible && p.sourceWords.trim());
+                const any = problems[0];
+                if (hard) {
+                  verdict = "contradicted";
+                  auditPassed = false;
+                  auditContradicted = true;
+                  explanation = `A second check found a mismatch (${hard.kind}): the claim says "${hard.claimWords}", but the source says "${hard.sourceWords}".`;
+                } else if (any) {
+                  verdict = "not_found";
+                  auditPassed = false;
+                  explanation = `A second check found the source doesn't back this part (${any.kind}): "${any.claimWords}". Read the source yourself.`;
+                } else {
+                  auditPassed = true;
+                }
+              } catch (err) {
+                console.error("verify: audit failed, downgrading supported to not_found", err instanceof Error ? err.name : "unknown");
+                verdict = "not_found";
+                auditPassed = false;
+                aiFailed = true;
+                explanation = "The second verification check did not complete, so this claim needs your review.";
+              }
+            }
+          } else if (verdict === "contradicted" && rules.verdict !== "contradicted" && !units && !pp && !account.wrong) {
+            // R11: AI-only contradiction requires second-check confirmation to trigger HOLD; otherwise REVIEW.
+            if (abortSignal?.aborted) {
+              auditContradicted = false;
+              aiFailed = true;
+            } else {
+              const auditBudget = takeBudget();
+              if (auditBudget !== "ok") {
+                auditContradicted = false;
+                limitedReason = auditBudget;
+              } else {
+                calls.audit = 1;
+                try {
+                  const problems = await audit(model, claim, context, excerpt, abortSignal);
+                  auditContradicted = problems.some(
+                    (p) =>
+                      (p.incompatible && (!p.sourceWords.trim() || quoteAppears(p.sourceWords, excerpt))) ||
+                      (auditCounts(p, claim) && (p.kind === "period" || p.kind === "roles" || p.kind === "scope" || p.kind === "condition")),
+                  );
+                } catch (err) {
+                  console.error("verify: contradiction audit failed, downgrading to review", err instanceof Error ? err.name : "unknown");
+                  auditContradicted = false;
+                  aiFailed = true;
+                }
+              }
+            }
+          }
+          // The fix must pass the code checks and then be found supported when judged again on its own.
+          let fix = "";
+          let fixCheck: VerifyResult["fixCheck"] = "";
+          if (verdict === "contradicted" && !abortSignal?.aborted) {
+            const tried = new Set<string>();
+            for (const candidate of [safeFix(output.fix, excerpt), safeFix(rules.fix, excerpt)]) {
+              if (!candidate || tried.has(candidate)) continue;
+              tried.add(candidate);
+              if (takeBudget() !== "ok") break;
+              calls.fixRecheck += 1;
+              if (await reverifyFix(model, candidate, context, excerpt, abortSignal)) {
+                fix = candidate;
+                fixCheck = "ai";
+                break;
+              }
+            }
+          }
+          // R11: rules "not_found" means unknown (not a disagreement with AI "supported" or "contradicted").
+          const judgesAgree = rules.verdict === "not_found" || verdict === "not_found" ? true : rules.verdict === verdict;
+          const result: VerifyResult = {
+            verdict,
+            quote: lock ? output.quote : verdict === "not_found" ? "" : output.quote,
+            quoteFound: Boolean(lock),
+            counterQuote: counter,
+            fix,
+            fixCheck,
+            explanation,
+            checks: {
+              quoteLock: lock,
+              figures: figures === false && account.allAccounted ? true : figures,
+              grounding,
+              groundingThreshold: grounding === null ? null : threshold,
+              groundingFailed,
+              judgesAgree,
+              ...(auditPassed !== undefined ? { auditPassed } : {}),
+              ...(auditContradicted !== undefined ? { auditContradicted } : {}),
+              arithmetic: recompute(output.calculations ?? [], excerpt),
+            },
+            mode: "ai",
+            ...(limitedReason ? { limited: limitedReason } : {}),
+            ...(aiFailed ? { aiFailed: true } : {}),
+            calls,
+          };
+          return result;
+        } catch (err) {
+          console.error("verify: model call failed, using offline check", err instanceof Error ? err.name : "unknown");
+          record("ai", false);
+          aiFailed = true;
+        }
+      }
     }
   }
   const { score: grounding, failed: groundingFailed } = await groundingPromise;
@@ -312,7 +409,7 @@ export async function verifyClaim(claim: string, context: string, excerpt: strin
     explanation,
     fix,
     fixCheck: fix ? "figures" : "",
-    limited: allowance !== "ok" && aiModel() ? allowance : "",
+    limited: limitedReason || (allowance !== "ok" && aiModel() ? allowance : ""),
     aiFailed,
     calls,
     checks: { ...rules.checks, grounding, groundingThreshold: grounding === null ? null : threshold, groundingFailed },

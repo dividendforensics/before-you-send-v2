@@ -48,6 +48,11 @@ export interface EmailFactCheckSummary {
   skippedCount: number;
   limited: string;
   aiFailed: boolean;
+  nonClaimCount?: number;
+  uncheckedCount?: number;
+  timedOutCount?: number;
+  bedrockCalls?: number;
+  cachedFromToken?: boolean;
   claims: EmailClaimCheckItem[];
 }
 
