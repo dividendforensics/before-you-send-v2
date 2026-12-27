@@ -19,6 +19,33 @@ export interface Finding {
   fieldPath?: string;
 }
 
+export type ClaimCheckStatus = "supported" | "contradicted" | "not_found" | "unverified" | "failed" | "skipped";
+
+export interface EmailClaimCheckItem {
+  id: string;
+  text: string;
+  status: ClaimCheckStatus;
+  quote: string;
+  explanation: string;
+  judgesAgree: boolean | null;
+  mode: "ai" | "offline" | "none";
+}
+
+export interface EmailFactCheckSummary {
+  mode: "rules" | "rules+bedrock";
+  totalClaims: number;
+  checkedClaims: number;
+  supportedCount: number;
+  contradictedCount: number;
+  unverifiedCount: number;
+  disagreementCount: number;
+  failedCount: number;
+  skippedCount: number;
+  limited: string;
+  aiFailed: boolean;
+  claims: EmailClaimCheckItem[];
+}
+
 export interface GuardianReport {
   workflow: GuardianWorkflow;
   gateDecision: GateDecision;
@@ -28,6 +55,7 @@ export interface GuardianReport {
   checkedAt: string;
   inputSha256: string;
   checkToken?: string;
+  factCheck?: EmailFactCheckSummary;
   engineMode: "server-in-memory-rules (no AI API fee)";
   scopeNotice: string;
 }
@@ -42,7 +70,10 @@ export type ApprovalErrorCode =
   | "ERR_APPROVAL_EXPIRED"
   | "ERR_SERVER_SECRET_UNCONFIGURED"
   | "ERR_TOKEN_REPLAYED"
-  | "ERR_TOKEN_STORE_SATURATED";
+  | "ERR_TOKEN_STORE_SATURATED"
+  | "ERR_PROOF_KEY_UNCONFIGURED"
+  | "ERR_PROOF_HOLD_BLOCKED"
+  | "ERR_UNCONFIRMED_REVIEW";
 
 export interface ExecutionResult {
   ok: boolean;

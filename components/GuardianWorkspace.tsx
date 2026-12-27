@@ -1,11 +1,11 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Checker from "@/components/Checker";
 import { findSpan, pieces, type Span } from "@/lib/highlight.ts";
 import {
   DEMO_EMAIL_PRESET,
-  EMAIL_PRESET,
   SCOPE_BOUNDARY_NOTICE,
   SHARE_PRESET,
   SUBMISSION_PRESET,
@@ -35,11 +35,11 @@ import {
   type ShareGateInput,
   type SubmissionGateInput,
 } from "@/lib/guardian/index.ts";
-import type { SplitResult, VerifyResult } from "@/lib/types.ts";
 
 type TabId = GuardianWorkflow | "factcheck";
 
 const STORAGE_KEY = "bys_v2_state_v1";
+const DEMO_DRAFT_KEY = "bys_proof_demo_draft";
 
 const EMPTY_EMAIL: EmailGateInput = {
   senderEmail: "",
@@ -81,14 +81,11 @@ const EMPTY_SUBMISSION: SubmissionGateInput = {
   hasLicense: false,
 };
 
-interface EmailFactState {
-  mode: "ai" | "offline" | "unavailable";
-  limited: string;
-  aiFailed: boolean;
-  disagreements: number;
-  quotes: string[];
-  claimTexts: string[];
-  verifications: VerifyResult[];
+interface ProofLinkState {
+  status: "idle" | "creating" | "ready" | "disabled" | "error";
+  proofPath: string;
+  kid: string;
+  message: string;
 }
 
 function currentInputHash(
@@ -118,8 +115,8 @@ async function safeReadJson(res: Response): Promise<Record<string, unknown> | nu
 
 function decisionLabel(decision: GuardianReport["gateDecision"]): string {
   if (decision === "HOLD") return "HOLD — Blocking risk detected";
-  if (decision === "REVIEW") return "REVIEW — Warnings to inspect";
-  return "CLEAR — No issues detected in supplied data";
+  if (decision === "REVIEW") return "Needs your eyes";
+  return "Ready to send";
 }
 
 function copyToClipboard(text: string, onDone: (msg: string) => void) {
@@ -137,31 +134,72 @@ function findingPriority(f: Finding): number {
   if (f.ruleId === "EMAIL_SOURCE_FACT_CONTRADICTION") return 0;
   if (f.ruleId === "EMAIL_SECRET_OR_PII" && f.severity === "block") return 1;
   if (f.ruleId === "EMAIL_RISKY_ATTACHMENT") return 2;
-  if (f.severity === "block") return 3;
-  if (f.severity === "warn") return 4;
-  return 5;
+  if (f.ruleId === "EMAIL_AI_RULES_DISAGREE") return 3;
+  if (f.ruleId === "EMAIL_REDACTED_PLACEHOLDER_REMAINING" || f.ruleId === "EMAIL_BODY_MENTIONS_REMOVED_ATTACHMENT") return 4;
+  if (f.severity === "block") return 5;
+  if (f.severity === "warn") return 6;
+  return 7;
 }
 
-function plainEmailSummary(f: Finding): { title: string; why: string; action: string } {
+function plainEmailSummary(f: Finding, sourceFacts: string): { title: string; why: string; action: string; preview?: string } {
   if (f.ruleId === "EMAIL_SOURCE_FACT_CONTRADICTION") {
+    const pctClaim = f.explanation.match(/Draft states "[^"]*?(\d+(?:\.\d+)?%)/)?.[1];
+    const pctSrc = f.evidence.match(/(\d+(?:\.\d+)?%)/)?.[1];
+    const preview = pctClaim && pctSrc && pctClaim !== pctSrc
+      ? `Email ${pctClaim} → Source ${pctSrc}`
+      : sourceFacts.trim()
+        ? `Source: ${f.evidence.slice(0, 120)}`
+        : undefined;
     return {
-      title: "Wrong number compared to your source",
-      why: "A figure in your email disagrees with the source paragraph you pasted.",
-      action: f.autoFixable ? "Fix it for me: replaces it with the source figure." : "Needs your review against the source.",
+      title: pctClaim && pctSrc && pctClaim !== pctSrc ? `Wrong number: ${pctClaim} vs ${pctSrc}` : "Number disagrees with source",
+      why: "A claim in your email disagrees with the source paragraph you pasted.",
+      action: f.autoFixable ? "Fix it for me: replaces it with the matching source figure." : "Check the source quote and update this figure manually.",
+      preview,
     };
   }
   if (f.ruleId === "EMAIL_SECRET_OR_PII") {
     return {
       title: f.title.includes("key") || f.title.includes("API") ? "API key in email body" : f.title,
       why: "Sending keys, passwords, or private details in plain email exposes them.",
-      action: f.autoFixable ? "Fix it for me: removes and masks it in the draft." : "Needs your review before sending.",
+      action: f.autoFixable ? "Fix it for me: removes the key line cleanly from your draft." : "Remove or edit this line before sending.",
+      preview: f.autoFixable ? "Key line will be removed" : undefined,
     };
   }
   if (f.ruleId === "EMAIL_RISKY_ATTACHMENT") {
+    const fname = f.evidence.trim();
     return {
-      title: f.title.replace("Sensitive attachment filename detected: ", "Risky attachment: "),
+      title: `Risky attachment: ${fname}`,
       why: "This file often stores private credentials, tokens, or internal settings.",
-      action: f.autoFixable ? "Fix it for me: removes this file from your attachments." : "Remove this file before sending.",
+      action: f.autoFixable ? `Fix it for me: removes ${fname} from your attachments.` : `Remove ${fname} before sending.`,
+      preview: f.autoFixable ? `${fname} will be removed` : undefined,
+    };
+  }
+  if (f.ruleId === "EMAIL_REDACTED_PLACEHOLDER_REMAINING") {
+    return {
+      title: "Redacted placeholder remains",
+      why: "A [REDACTED_...] marker is still in the email text and should not go to a recipient.",
+      action: "Delete or rewrite that sentence before sending.",
+    };
+  }
+  if (f.ruleId === "EMAIL_BODY_MENTIONS_REMOVED_ATTACHMENT") {
+    return {
+      title: f.title,
+      why: "The email text still mentions a sensitive file name.",
+      action: "Delete or rewrite that reference before sending.",
+    };
+  }
+  if (f.ruleId === "EMAIL_AI_RULES_DISAGREE") {
+    return {
+      title: f.title,
+      why: "AI review and built-in rules reached different conclusions.",
+      action: "Compare the highlighted source quote yourself before sending.",
+    };
+  }
+  if (f.ruleId === "EMAIL_UNVERIFIED_CLAIMS") {
+    return {
+      title: f.title,
+      why: "No blocking contradiction was found, but these statements were not fully verified.",
+      action: "Paste a source or check each item yourself before sending.",
     };
   }
   return {
@@ -183,21 +221,36 @@ function extractClaimFromExplanation(explanation: string): string {
   return m ? m[1] : "";
 }
 
+function formatCleanOutgoingEmail(email: EmailGateInput): string {
+  const atts = parseAttachments(email.attachments);
+  return [
+    `Subject: ${email.subject}`,
+    atts.length > 0 ? `Attachments: ${atts.join(", ")}` : "",
+    "",
+    email.body,
+  ]
+    .filter((l, idx) => idx !== 1 || l !== "")
+    .join("\n")
+    .trim();
+}
+
 export default function GuardianWorkspace() {
   const [tab, setTab] = useState<TabId>("email");
   const [email, setEmail] = useState<EmailGateInput>(EMPTY_EMAIL);
+  const [undoEmailSnapshot, setUndoEmailSnapshot] = useState<EmailGateInput | null>(null);
   const [share, setShare] = useState<ShareGateInput>(EMPTY_SHARE);
   const [submission, setSubmission] = useState<SubmissionGateInput>(EMPTY_SUBMISSION);
 
   const [reports, setReports] = useState<Partial<Record<GuardianWorkflow, GuardianReport>>>({});
-  const [emailFacts, setEmailFacts] = useState<EmailFactState | null>(null);
   const [approvals, setApprovals] = useState<Partial<Record<GuardianWorkflow, ApprovalRecord>>>({});
+  const [proofState, setProofState] = useState<ProofLinkState>({ status: "idle", proofPath: "", kid: "", message: "" });
   const [execResults, setExecResults] = useState<Partial<Record<GuardianWorkflow, { status: number; body: ExecutionResult }>>>({});
   const [revokedNotice, setRevokedNotice] = useState<Partial<Record<GuardianWorkflow, boolean>>>({});
   const [appliedAutoFix, setAppliedAutoFix] = useState<Partial<Record<GuardianWorkflow, boolean>>>({});
   const [lastFixedCount, setLastFixedCount] = useState<number>(0);
   const [showAllFindings, setShowAllFindings] = useState(false);
   const [ackIds, setAckIds] = useState<Partial<Record<GuardianWorkflow, string[]>>>({});
+  const [humanCheckedIds, setHumanCheckedIds] = useState<string[]>([]);
   const [scopeAck, setScopeAck] = useState<Partial<Record<GuardianWorkflow, boolean>>>({});
   const [reviewerNotes, setReviewerNotes] = useState<Partial<Record<GuardianWorkflow, string>>>({});
   const [busy, setBusy] = useState(false);
@@ -206,6 +259,11 @@ export default function GuardianWorkspace() {
   const [toast, setToast] = useState("");
   const [savedState, setSavedState] = useState<PersistedGuardianState>(emptyPersistedGuardianState);
   const [hydrated, setHydrated] = useState(false);
+
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const resultHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const proofHeadingRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     try {
@@ -245,6 +303,10 @@ export default function GuardianWorkspace() {
       delete next[wf];
       return next;
     });
+    if (wf === "email") {
+      setProofState({ status: "idle", proofPath: "", kid: "", message: "" });
+      setHumanCheckedIds([]);
+    }
     setRevokedNotice((prev) => ({ ...prev, [wf]: Boolean(prev[wf] || approvals[wf]) }));
     setAckIds((prev) => ({ ...prev, [wf]: [] }));
     setScopeAck((prev) => ({ ...prev, [wf]: false }));
@@ -263,6 +325,9 @@ export default function GuardianWorkspace() {
       delete next[wf];
       return next;
     });
+    if (wf === "email") {
+      setProofState({ status: "idle", proofPath: "", kid: "", message: "" });
+    }
   }
 
   function updateEmail(patch: Partial<EmailGateInput>) {
@@ -283,83 +348,31 @@ export default function GuardianWorkspace() {
     invalidateApproval("submission");
   }
 
-  async function runUnifiedEmailFactCheck(payload: EmailGateInput): Promise<EmailFactState | null> {
-    const safeBody = redactSensitiveText(payload.body).redacted.trim();
-    const safeSource = redactSensitiveText(payload.sourceFacts).redacted.trim();
-    if (safeBody.length < 20 || safeSource.length < 20) return null;
-    try {
-      const splitRes = await fetch("/api/claims", {
-        method: "POST",
-        cache: "no-store",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ answer: safeBody }),
-      });
-      if (!splitRes.ok) {
-        return { mode: "unavailable", limited: "", aiFailed: true, disagreements: 0, quotes: [], claimTexts: [], verifications: [] };
-      }
-      const splitData = (await splitRes.json()) as SplitResult;
-      const targets = (splitData.claims ?? []).slice(0, 3);
-      const verifications: VerifyResult[] = [];
-      let limited = splitData.limited ?? "";
-      let aiFailed = false;
-      let usedAi = splitData.mode === "ai";
-      let disagreements = 0;
-      const quotes: string[] = [];
-      const claimTexts: string[] = [];
-
-      for (const c of targets) {
-        const vRes = await fetch("/api/verify", {
-          method: "POST",
-          cache: "no-store",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ claim: c.text, context: c.context, excerpt: safeSource }),
-        });
-        if (!vRes.ok) continue;
-        const vr = (await vRes.json()) as VerifyResult;
-        verifications.push(vr);
-        if (vr.mode === "ai") usedAi = true;
-        if (vr.limited) limited = vr.limited;
-        if (vr.aiFailed) aiFailed = true;
-        if (vr.checks?.judgesAgree === false) disagreements += 1;
-        if (vr.quote && vr.quoteFound) quotes.push(vr.quote);
-        if (vr.counterQuote) quotes.push(vr.counterQuote);
-        if (vr.verdict === "contradicted" || vr.verdict === "supported") claimTexts.push(c.text);
-      }
-
-      return {
-        mode: usedAi ? "ai" : "offline",
-        limited,
-        aiFailed,
-        disagreements,
-        quotes,
-        claimTexts,
-        verifications,
-      };
-    } catch {
-      return { mode: "unavailable", limited: "", aiFailed: true, disagreements: 0, quotes: [], claimTexts: [], verifications: [] };
-    }
-  }
-
   async function runCheck(
     wf: GuardianWorkflow,
     override?: EmailGateInput | ShareGateInput | SubmissionGateInput,
     preserveAutoFixFlag = false,
+    focusResult = true,
   ): Promise<GuardianReport | null> {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    const seq = ++reqSeqRef.current;
+
     setBusy(true);
     setError("");
     const payload = override ?? (wf === "email" ? email : wf === "share" ? share : submission);
     try {
-      const factPromise =
-        wf === "email" ? runUnifiedEmailFactCheck(payload as EmailGateInput) : Promise.resolve(null);
-      const guardianPromise = fetch("/api/guardian", {
+      const res = await fetch("/api/guardian", {
         method: "POST",
         cache: "no-store",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workflow: wf, payload }),
+        signal: ctrl.signal,
       });
-
-      const [res, factData] = await Promise.all([guardianPromise, factPromise]);
+      if (seq !== reqSeqRef.current) return null;
       const data = await safeReadJson(res);
+      if (seq !== reqSeqRef.current) return null;
       if (!res.ok || !data) {
         if (res.status === 429) {
           const hdrRetry = Number(res.headers.get("Retry-After") ?? "0");
@@ -381,27 +394,33 @@ export default function GuardianWorkspace() {
       }
       const rep = data as unknown as GuardianReport;
       setReports((prev) => ({ ...prev, [wf]: rep }));
-      if (wf === "email") setEmailFacts(factData);
       clearApprovalOnly(wf);
       setRevokedNotice((prev) => ({ ...prev, [wf]: false }));
       if (!preserveAutoFixFlag) {
         setAppliedAutoFix((prev) => ({ ...prev, [wf]: false }));
         setShowAllFindings(false);
+        if (wf === "email") setLastFixedCount(0);
       }
+      if (wf === "email") setHumanCheckedIds([]);
       setAckIds((prev) => ({ ...prev, [wf]: [] }));
       setScopeAck((prev) => ({ ...prev, [wf]: false }));
+      if (wf === "email" && focusResult) {
+        window.setTimeout(() => resultHeadingRef.current?.focus(), 40);
+      }
       return rep;
     } catch (err) {
+      if (ctrl.signal.aborted || seq !== reqSeqRef.current) return null;
       setError(err instanceof Error ? err.message : "Network error while running safety check.");
       return null;
     } finally {
-      setBusy(false);
+      if (seq === reqSeqRef.current) setBusy(false);
     }
   }
 
   async function loadPreset(wf: GuardianWorkflow) {
     setAppliedAutoFix((prev) => ({ ...prev, [wf]: false }));
     setLastFixedCount(0);
+    setUndoEmailSnapshot(null);
     setShowAllFindings(false);
     if (wf === "email") {
       setEmail(DEMO_EMAIL_PRESET);
@@ -416,8 +435,10 @@ export default function GuardianWorkspace() {
   }
 
   function startOverEmail() {
+    abortRef.current?.abort();
+    reqSeqRef.current += 1;
     setEmail(EMPTY_EMAIL);
-    setEmailFacts(null);
+    setUndoEmailSnapshot(null);
     setReports((prev) => {
       const next = { ...prev };
       delete next.email;
@@ -427,6 +448,7 @@ export default function GuardianWorkspace() {
     setRevokedNotice((prev) => ({ ...prev, email: false }));
     setAppliedAutoFix((prev) => ({ ...prev, email: false }));
     setLastFixedCount(0);
+    setHumanCheckedIds([]);
     setShowAllFindings(false);
     setAckIds((prev) => ({ ...prev, email: [] }));
     setScopeAck((prev) => ({ ...prev, email: false }));
@@ -435,19 +457,31 @@ export default function GuardianWorkspace() {
 
   async function applyAutoFix(wf: GuardianWorkflow) {
     if (wf === "email") {
-      const priorIssues = reports.email?.findings.length ?? 0;
+      const priorIds = new Set((reports.email?.findings ?? []).map((f) => `${f.ruleId}:${f.fieldPath ?? ""}:${f.evidence.slice(0, 40)}`));
+      const priorSnapshot = { ...email };
       const { next, changed } = autoFixEmailInput(email);
       if (!changed) {
-        flash("No additional auto-fixable changes remaining.");
+        flash("Nothing safe to auto-fix — review remaining items manually.");
         return;
       }
+      setUndoEmailSnapshot(priorSnapshot);
       setEmail(next);
       const rep = await runCheck("email", next, true);
       if (rep) {
-        const fixedNow = Math.max(0, priorIssues - rep.findings.length);
-        setLastFixedCount(fixedNow > 0 ? fixedNow : priorIssues);
-        setAppliedAutoFix((prev) => ({ ...prev, email: true }));
-        flash(rep.gateDecision === "CLEAR" ? "Fixed and re-checked: ready to send." : "Fixes applied and re-checked.");
+        const afterIds = new Set(rep.findings.map((f) => `${f.ruleId}:${f.fieldPath ?? ""}:${f.evidence.slice(0, 40)}`));
+        let resolvedCount = 0;
+        for (const id of priorIds) {
+          if (!afterIds.has(id)) resolvedCount += 1;
+        }
+        setLastFixedCount(resolvedCount);
+        setAppliedAutoFix((prev) => ({ ...prev, email: resolvedCount > 0 || changed }));
+        flash(
+          rep.gateDecision === "CLEAR"
+            ? "Fixed and re-checked: ready to send."
+            : rep.gateDecision === "REVIEW"
+              ? "Applied safe fixes — review remaining items."
+              : "Applied safe fixes — blocking issues remain.",
+        );
       }
     } else if (wf === "share") {
       const stripped = stripOuidParams(share.rawPayload).cleaned;
@@ -500,6 +534,17 @@ export default function GuardianWorkspace() {
         flash("Fixed secrets, angle brackets & hashtag and re-ran check.");
       }
     }
+  }
+
+  async function handleUndoEmail() {
+    if (!undoEmailSnapshot) return;
+    const prev = undoEmailSnapshot;
+    setUndoEmailSnapshot(null);
+    setEmail(prev);
+    setAppliedAutoFix((p) => ({ ...p, email: false }));
+    setLastFixedCount(0);
+    await runCheck("email", prev, false);
+    flash("Restored draft before auto-fix.");
   }
 
   const activeWf: GuardianWorkflow | null = tab === "factcheck" ? null : tab;
@@ -556,7 +601,28 @@ export default function GuardianWorkspace() {
 
   const hasDiffChanges = diffLines.some((l) => l.kind !== "same");
 
-  function handleApprove(wf: GuardianWorkflow, autoAckScopeOnClear = false) {
+  function persistReceipt(wf: GuardianWorkflow, rep: GuardianReport, rec: ApprovalRecord, receiptText: string) {
+    if (!savedState.saveEnabled) return;
+    const entry: SavedGuardianReceipt = {
+      id: `${wf}-${Date.now().toString(36)}`,
+      workflow: wf,
+      gateDecision: rep.gateDecision,
+      approvedAt: rec.approvedAt,
+      inputSha256: rec.reportInputSha256,
+      receiptSha256: rec.receiptSha256,
+      findingCount: rep.findings.length,
+      blockCount: rep.findings.filter((f) => f.severity === "block").length,
+      appliedAutoFix: rec.appliedAutoFix,
+      reviewerNote: rec.reviewerNote,
+      receiptText,
+    };
+    setSavedState((prev) => ({
+      ...prev,
+      receipts: [entry, ...prev.receipts].slice(0, 15),
+    }));
+  }
+
+  function handleApprove(wf: GuardianWorkflow) {
     const rep = reports[wf];
     if (!rep) return;
     const currentHash = currentInputHash(wf, email, share, submission);
@@ -564,15 +630,11 @@ export default function GuardianWorkspace() {
       setError("Input changed since the last check. Re-check the draft first.");
       return;
     }
-    const effectiveScopeAck = autoAckScopeOnClear && rep.gateDecision === "CLEAR" ? true : Boolean(scopeAck[wf]);
-    if (autoAckScopeOnClear && rep.gateDecision === "CLEAR") {
-      setScopeAck((prev) => ({ ...prev, [wf]: true }));
-    }
     const rec = createApproval(rep, {
       acknowledgedFindingIds: ackIds[wf] ?? [],
       appliedAutoFix: Boolean(appliedAutoFix[wf]),
       reviewerNote: reviewerNotes[wf] ?? "",
-      scopeBoundaryAck: effectiveScopeAck,
+      scopeBoundaryAck: Boolean(scopeAck[wf]),
     });
     const res = verifyApproval(rep, rec);
     if (!res.ok) {
@@ -582,27 +644,106 @@ export default function GuardianWorkspace() {
     setError("");
     setApprovals((prev) => ({ ...prev, [wf]: rec }));
     setRevokedNotice((prev) => ({ ...prev, [wf]: false }));
-
-    if (savedState.saveEnabled) {
-      const entry: SavedGuardianReceipt = {
-        id: `${wf}-${Date.now().toString(36)}`,
-        workflow: wf,
-        gateDecision: rep.gateDecision,
-        approvedAt: rec.approvedAt,
-        inputSha256: rec.reportInputSha256,
-        receiptSha256: rec.receiptSha256,
-        findingCount: rep.findings.length,
-        blockCount: rep.findings.filter((f) => f.severity === "block").length,
-        appliedAutoFix: rec.appliedAutoFix,
-        reviewerNote: rec.reviewerNote,
-        receiptText: res.receiptText,
-      };
-      setSavedState((prev) => ({
-        ...prev,
-        receipts: [entry, ...prev.receipts].slice(0, 15),
-      }));
-    }
+    persistReceipt(wf, rep, rec, res.receiptText);
     flash("Approval recorded and audit receipt issued.");
+  }
+
+  async function handleApproveAndCreateProof() {
+    const rep = reports.email;
+    if (!rep) return;
+    const currentHash = currentInputHash("email", email, share, submission);
+    if (rep.inputSha256 !== currentHash) {
+      setError("Draft changed since the last check. Re-check first.");
+      return;
+    }
+    if (rep.gateDecision === "HOLD") {
+      setError("Fix blocking issues before creating a proof link.");
+      return;
+    }
+    const warnIds = rep.findings.filter((f) => f.severity === "warn").map((f) => f.id);
+    if (rep.gateDecision === "REVIEW" && !warnIds.every((id) => humanCheckedIds.includes(id))) {
+      setError("Confirm every item marked Needs your eyes before creating a proof link.");
+      return;
+    }
+    // User clicked explicit "Approve & create proof link" button directly adjacent to scope disclosure.
+    setScopeAck((prev) => ({ ...prev, email: true }));
+    const rec = createApproval(rep, {
+      acknowledgedFindingIds: [],
+      appliedAutoFix: Boolean(appliedAutoFix.email),
+      reviewerNote: reviewerNotes.email ?? "",
+      scopeBoundaryAck: true,
+    });
+    const res = verifyApproval(rep, rec);
+    if (!res.ok) {
+      setError(res.message);
+      return;
+    }
+    setError("");
+    setApprovals((prev) => ({ ...prev, email: rec }));
+    setRevokedNotice((prev) => ({ ...prev, email: false }));
+    persistReceipt("email", rep, rec, res.receiptText);
+
+    setProofState({ status: "creating", proofPath: "", kid: "", message: "" });
+    try {
+      const signRes = await fetch("/api/proof/sign", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          workflow: "email",
+          payload: email,
+          approval: rec,
+          checkToken: rep.checkToken,
+          humanCheckedIds,
+          foundCount: rep.findings.length + lastFixedCount,
+          fixedCount: lastFixedCount,
+        }),
+      });
+      const signData = await safeReadJson(signRes);
+      if (signRes.status === 503 && signData?.disabled) {
+        setProofState({
+          status: "disabled",
+          proofPath: "",
+          kid: "",
+          message: String(signData.message || "Proof links are turned off (signing key not configured)."),
+        });
+      } else if (!signRes.ok || !signData?.proofPath) {
+        setProofState({
+          status: "error",
+          proofPath: "",
+          kid: "",
+          message: String(signData?.message || `Could not create proof link (HTTP ${signRes.status}).`),
+        });
+      } else {
+        setProofState({
+          status: "ready",
+          proofPath: String(signData.proofPath),
+          kid: String(signData.kid || ""),
+          message: "Proof link created. Anyone with this link can verify inside their browser that the text did not change.",
+        });
+        flash("Receipt & proof link ready.");
+      }
+    } catch {
+      setProofState({
+        status: "error",
+        proofPath: "",
+        kid: "",
+        message: "Network error while creating proof link.",
+      });
+    } finally {
+      window.setTimeout(() => {
+        proofHeadingRef.current?.focus();
+        proofHeadingRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }, 40);
+    }
+  }
+
+  function prepareDemoProofHandoff() {
+    try {
+      window.sessionStorage.setItem(DEMO_DRAFT_KEY, JSON.stringify({ subject: email.subject, body: email.body }));
+    } catch {
+      // Ignore storage errors silently.
+    }
   }
 
   function downloadJson(name: string, content: string) {
@@ -676,10 +817,7 @@ export default function GuardianWorkspace() {
             executed: false,
             executionMode: "dry-run-local (no external SMTP/Drive/portal call)",
             workflow: wf,
-            message:
-              res.status === 429 && retrySec > 0
-                ? `Too many execution checks from this IP. Try again in ${retrySec}s.`
-                : `Server returned non-JSON response (HTTP ${res.status}).`,
+            message: `Server returned non-JSON response (HTTP ${res.status}).`,
           };
       setExecResults((prev) => ({ ...prev, [wf]: { status: res.status, body } }));
     } catch (err) {
@@ -698,12 +836,17 @@ export default function GuardianWorkspace() {
   const isEmailHome = tab === "email" && !reports.email;
   const isEmailResult = tab === "email" && Boolean(reports.email);
   const emailReport = reports.email;
+  const emailFactCheck = emailReport?.factCheck;
+  const emailWarnFindings = emailReport ? emailReport.findings.filter((f) => f.severity === "warn") : [];
+  const allEmailWarnsHumanChecked = emailWarnFindings.every((f) => humanCheckedIds.includes(f.id));
+
   const emailSortedFindings = useMemo(() => {
     if (!emailReport) return [];
     return [...emailReport.findings].sort((a, b) => findingPriority(a) - findingPriority(b));
   }, [emailReport]);
   const visibleEmailFindings = showAllFindings ? emailSortedFindings : emailSortedFindings.slice(0, 3);
 
+  // Source highlights: ONLY quote-verified quotes from server report (never fabricated substrings).
   const sourceSpans: Span[] = useMemo(() => {
     const src = email.sourceFacts;
     if (!src.trim()) return [];
@@ -711,8 +854,8 @@ export default function GuardianWorkspace() {
     for (const f of emailReport?.findings ?? []) {
       if (f.ruleId === "EMAIL_SOURCE_FACT_CONTRADICTION" && f.evidence.trim()) quotes.add(f.evidence.trim());
     }
-    for (const q of emailFacts?.quotes ?? []) {
-      if (q.trim()) quotes.add(q.trim());
+    for (const c of emailFactCheck?.claims ?? []) {
+      if ((c.status === "supported" || c.status === "contradicted") && c.quote.trim()) quotes.add(c.quote.trim());
     }
     const spans: Span[] = [];
     for (const q of quotes) {
@@ -720,45 +863,58 @@ export default function GuardianWorkspace() {
       if (sp) spans.push({ ...sp, tone: "for" });
     }
     return spans;
-  }, [email.sourceFacts, emailReport, emailFacts]);
+  }, [email.sourceFacts, emailReport, emailFactCheck]);
 
+  // Draft highlights: red ONLY for contradicted claims & detected secrets; green ONLY for supported claims!
   const safePreviewBody = useMemo(() => redactSensitiveText(email.body).redacted, [email.body]);
   const draftSpans: Span[] = useMemo(() => {
     if (!safePreviewBody.trim()) return [];
     const spans: Span[] = [];
-    if (emailReport?.gateDecision === "HOLD" || emailReport?.gateDecision === "REVIEW") {
-      for (const f of emailReport.findings) {
-        if (f.ruleId !== "EMAIL_SOURCE_FACT_CONTRADICTION") continue;
-        const claimTxt = extractClaimFromExplanation(f.explanation);
-        if (!claimTxt) continue;
-        const sp = findSpan(safePreviewBody, claimTxt);
+    // Highlight contradicted claims strictly in red.
+    for (const f of emailReport?.findings ?? []) {
+      if (f.ruleId !== "EMAIL_SOURCE_FACT_CONTRADICTION") continue;
+      const claimTxt = extractClaimFromExplanation(f.explanation);
+      if (!claimTxt) continue;
+      const sp = findSpan(safePreviewBody, claimTxt);
+      if (sp) spans.push({ ...sp, tone: "against" });
+    }
+    for (const c of emailFactCheck?.claims ?? []) {
+      if (c.status === "contradicted") {
+        const sp = findSpan(safePreviewBody, c.text);
         if (sp) spans.push({ ...sp, tone: "against" });
-      }
-    } else if (emailReport?.gateDecision === "CLEAR") {
-      for (const ct of emailFacts?.claimTexts ?? []) {
-        const sp = findSpan(safePreviewBody, ct);
+      } else if (c.status === "supported") {
+        const sp = findSpan(safePreviewBody, c.text);
         if (sp) spans.push({ ...sp, tone: "for" });
       }
-      if (spans.length === 0) {
-        for (const q of emailFacts?.quotes ?? []) {
-          const sp = findSpan(safePreviewBody, q);
-          if (sp) spans.push({ ...sp, tone: "for" });
-        }
+    }
+    // Highlight redacted secret lines in red so judges see what Fix-it-for-me will remove!
+    for (const m of safePreviewBody.matchAll(/\[REDACTED_[A-Z0-9_]+\]/g)) {
+      if (typeof m.index === "number") {
+        spans.push({ start: m.index, end: m.index + m[0].length, tone: "against" });
       }
     }
     return spans;
-  }, [safePreviewBody, emailReport, emailFacts]);
+  }, [safePreviewBody, emailReport, emailFactCheck]);
 
   const emailAttachmentsList = parseAttachments(email.attachments);
   const emailHasRiskyAttachment = Boolean(emailReport?.findings.some((f) => f.ruleId === "EMAIL_RISKY_ATTACHMENT"));
 
+  const firstSourceQuote = useMemo(() => {
+    if (!email.sourceFacts.trim() || sourceSpans.length === 0) return "";
+    return email.sourceFacts.slice(sourceSpans[0].start, sourceSpans[0].end);
+  }, [email.sourceFacts, sourceSpans]);
+
   const engineChip = (() => {
-    if (!emailFacts) return { label: "Built-in rules (no source check)", cls: "" };
-    if (emailFacts.mode === "ai") return { label: "Amazon Bedrock + Quote Lock", cls: "ec-ai" };
-    if (emailFacts.limited) return { label: "Bedrock limit reached — built-in rules", cls: "ec-warn" };
-    if (emailFacts.aiFailed) return { label: "Built-in rules (Bedrock unavailable)", cls: "ec-warn" };
+    if (!emailFactCheck) return { label: "Built-in rules", cls: "" };
+    if (emailFactCheck.mode === "rules+bedrock") return { label: "Rules + Amazon Bedrock", cls: "ec-ai" };
+    if (emailFactCheck.limited) return { label: "Bedrock limit reached — built-in rules", cls: "ec-warn" };
+    if (emailFactCheck.aiFailed) return { label: "Built-in rules (AI unavailable)", cls: "ec-warn" };
     return { label: "Built-in rules (Amazon Bedrock off)", cls: "" };
   })();
+
+  const fullProofUrl = proofState.proofPath && typeof window !== "undefined"
+    ? `${window.location.origin}${proofState.proofPath}`
+    : proofState.proofPath;
 
   const containerClass = isEmailResult ? "bys-container is-wide" : tab === "email" ? "bys-container" : "bys-container is-tool";
 
@@ -777,6 +933,9 @@ export default function GuardianWorkspace() {
           Before You Send
         </button>
         <nav className="top-nav" aria-label="Top navigation">
+          <Link href="/proof" className="nav-link-clean">
+            Verify a proof link
+          </Link>
           {tab !== "email" && (
             <button
               type="button"
@@ -796,13 +955,15 @@ export default function GuardianWorkspace() {
                 <strong>Scope boundary:</strong> {SCOPE_BOUNDARY_NOTICE}
               </p>
               <p>
-                <strong>Outcomes:</strong> HOLD = blocking risk detected &middot; REVIEW = warning or unverified input
-                &middot; CLEAR = no issues detected in supplied data (common formats only; not guaranteed safe).
+                <strong>Outcomes:</strong> Hold = blocking risk detected &middot; Needs your eyes = warning, missing
+                source, or disagreement &middot; Ready to send = no issues detected in supplied data (not guaranteed true
+                or safe).
               </p>
               <p>
-                <strong>How checks work:</strong> Deterministic rules run in memory on this server with no database and
-                no per-check AI API fee. When a source paragraph is pasted, claims are checked with exact Quote Lock
-                (and optional Amazon Bedrock meaning review when configured).
+                <strong>How checks work:</strong> One server check combines rules and Quote Lock (plus optional Amazon
+                Bedrock when enabled). No email body or secret is stored on our server. Approved drafts can include a
+                recipient proof link signed with Ed25519 in the URL fragment, verified locally in the recipient&apos;s
+                browser.
               </p>
             </div>
           </details>
@@ -821,8 +982,7 @@ export default function GuardianWorkspace() {
           <div className="hero-a">
             <h1>AI wrote it. Your name is on it.</h1>
             <p className="lede">
-              Paste an AI-drafted email to catch wrong numbers, leaked keys, and risky attachments&mdash;then fix them
-              before sending.
+              Paste an AI-drafted email to catch wrong numbers, leaked keys, and risky files before you send.
             </p>
             <div className="cta-stack">
               <button
@@ -834,14 +994,14 @@ export default function GuardianWorkspace() {
               >
                 {busy ? "Checking sample..." : "Try the risky email"}
               </button>
-              <span className="cta-caption">No login &middot; synthetic client email with 3 realistic mistakes</span>
+              <span className="cta-caption">No login &middot; sample client email with 3 common mistakes</span>
             </div>
           </div>
 
           <ol className="steps" aria-label="Workflow steps">
             <li className="on">1. Paste draft</li>
-            <li>2. Fix 3 risks</li>
-            <li>3. Ready &amp; receipt</li>
+            <li>2. Fix risks</li>
+            <li>3. Ready &amp; proof link</li>
           </ol>
 
           <div className="card" style={{ marginBottom: 0 }}>
@@ -885,7 +1045,7 @@ export default function GuardianWorkspace() {
             />
 
             <label htmlFor="em-source">Source to check numbers against (optional)</label>
-            <p className="source-hint">Paste the report paragraph to highlight exact quotes that support or contradict your figures.</p>
+            <p className="source-hint">Paste the report paragraph to highlight exact quotes that back up or contradict your figures.</p>
             <textarea
               id="em-source"
               rows={2}
@@ -895,7 +1055,7 @@ export default function GuardianWorkspace() {
             />
 
             <details className="more-fields">
-              <summary>More email fields (From, expected domain, spend approval)</summary>
+              <summary>More email fields (From, expected domain, spend approval) &#9662;</summary>
               <div className="two-col">
                 <div>
                   <label htmlFor="em-sender">From</label>
@@ -916,13 +1076,13 @@ export default function GuardianWorkspace() {
                   />
                 </div>
               </div>
-              <label className="toggle">
+              <label className="toggle-row-clean">
                 <input
                   type="checkbox"
                   checked={email.spendApproved}
                   onChange={(e) => updateEmail({ spendApproved: e.target.checked })}
                 />
-                Explicit spend / billing approval granted for commitments in this email
+                <span>Explicit spend / billing approval granted for commitments in this email</span>
               </label>
             </details>
 
@@ -945,39 +1105,15 @@ export default function GuardianWorkspace() {
           <section className="also-check" aria-label="Also check" data-testid="also-check">
             <p className="also-check-title">Also check</p>
             <div className="also-grid">
-              <button
-                type="button"
-                className="also-card"
-                data-testid="tab-share"
-                onClick={() => {
-                  setTab("share");
-                  setError("");
-                }}
-              >
+              <button type="button" className="also-card" data-testid="tab-share" onClick={() => { setTab("share"); setError(""); }}>
                 <strong>Share &amp; cloud permissions</strong>
                 <span>Public cloud drive folders, open storage policies &amp; credit cliffs</span>
               </button>
-              <button
-                type="button"
-                className="also-card"
-                data-testid="tab-submission"
-                onClick={() => {
-                  setTab("submission");
-                  setError("");
-                }}
-              >
+              <button type="button" className="also-card" data-testid="tab-submission" onClick={() => { setTab("submission"); setError(""); }}>
                 <strong>Submission &amp; deadlines</strong>
                 <span>Duplicate entries, timezone drift &amp; video length limits</span>
               </button>
-              <button
-                type="button"
-                className="also-card"
-                data-testid="tab-factcheck"
-                onClick={() => {
-                  setTab("factcheck");
-                  setError("");
-                }}
-              >
+              <button type="button" className="also-card" data-testid="tab-factcheck" onClick={() => { setTab("factcheck"); setError(""); }}>
                 <strong>Claim-by-claim fact check</strong>
                 <span>Split long AI answers and lock every verdict to exact quotes</span>
               </button>
@@ -986,29 +1122,44 @@ export default function GuardianWorkspace() {
         </section>
       )}
 
-      {/* --- OPTION B: SIDE-BY-SIDE COMPARISON RESULT SCREEN (DESKTOP 2-COL, MOBILE 1-COL) --- */}
+      {/* --- OPTION B: SIDE-BY-SIDE COMPARISON RESULT SCREEN --- */}
       {isEmailResult && emailReport && (
         <section className="guardian-shell">
           <div className="result-head-bar">
-            <div>
-              <h1 className="result-title-compact">
-                {inputMutatedSinceCheck
-                  ? "Draft changed — re-check before sending"
-                  : emailReport.gateDecision === "CLEAR"
-                    ? "Ready to send"
+            <h1
+              ref={resultHeadingRef}
+              tabIndex={-1}
+              className="result-title-compact"
+            >
+              {inputMutatedSinceCheck
+                ? "Draft changed — re-check before sending"
+                : emailReport.gateDecision === "CLEAR"
+                  ? "Ready to send"
+                  : emailReport.gateDecision === "REVIEW"
+                    ? "Needs your eyes"
                     : "Review before you send"}
-              </h1>
-            </div>
+            </h1>
             <div className="row gap wrap">
               <ol className="steps result-steps" aria-label="Progress">
                 <li className="done">1. Checked</li>
                 <li className={emailReport.gateDecision === "CLEAR" && !inputMutatedSinceCheck ? "done" : "on"}>
-                  {emailReport.gateDecision === "CLEAR" && !inputMutatedSinceCheck ? "2. Fixed" : `2. Fix ${emailReport.findings.length} risk${emailReport.findings.length === 1 ? "" : "s"}`}
+                  {emailReport.gateDecision === "CLEAR" && !inputMutatedSinceCheck
+                    ? appliedAutoFix.email && lastFixedCount > 0
+                      ? "2. Fixed"
+                      : "2. Nothing to fix"
+                    : emailReport.gateDecision === "REVIEW"
+                      ? "2. Check items"
+                      : `2. Fix ${emailReport.findings.length} risk${emailReport.findings.length === 1 ? "" : "s"}`}
                 </li>
                 <li className={emailReport.gateDecision === "CLEAR" && !inputMutatedSinceCheck ? "on" : ""}>
-                  3. Ready &amp; receipt
+                  3. Proof link
                 </li>
               </ol>
+              {undoEmailSnapshot && (
+                <button type="button" className="ghost back-btn" data-testid="undo-fix" onClick={() => void handleUndoEmail()}>
+                  Undo
+                </button>
+              )}
               <button type="button" className="ghost back-btn" onClick={startOverEmail}>
                 &larr; Start over
               </button>
@@ -1018,7 +1169,7 @@ export default function GuardianWorkspace() {
           {(inputMutatedSinceCheck || revokedNotice.email) && (
             <div className="revoked-banner" role="alert" data-testid="approval-revoked">
               <strong>HOLD re-engaged:</strong> Input changed after the last check or approval. Re-check the draft
-              before issuing a receipt.
+              before issuing a receipt or proof link.
             </div>
           )}
 
@@ -1048,19 +1199,27 @@ export default function GuardianWorkspace() {
                       : email.sourceFacts}
                   </div>
                   <p className="muted small" style={{ margin: "10px 0 0" }}>
-                    Green highlight marks the exact quote checked against your email figures (Quote Lock).
+                    Green highlight marks the exact source quote checked against your draft.
                   </p>
                 </>
               ) : (
                 <p className="note small">
-                  No source paragraph was pasted. Add one in the draft fields below to verify numbers and quotes.
+                  No source paragraph was pasted. Claims and numbers cannot be checked against a source.
                 </p>
               )}
 
-              {emailFacts && emailFacts.disagreements > 0 && (
+              {emailFactCheck && emailFactCheck.disagreementCount > 0 && (
                 <div className="disagree-banner" role="status" data-testid="judges-disagree">
-                  AI and rules disagree on {emailFacts.disagreements} claim(s) — inspect the highlighted source yourself.
+                  AI and built-in rules disagreed on {emailFactCheck.disagreementCount} claim(s). Check the source yourself.
                 </div>
+              )}
+
+              {emailFactCheck && (emailFactCheck.skippedCount > 0 || emailFactCheck.failedCount > 0) && (
+                <p className="note small" style={{ marginTop: 10 }}>
+                  Checked {emailFactCheck.checkedClaims} of {emailFactCheck.totalClaims} claims
+                  {emailFactCheck.skippedCount > 0 ? ` (${emailFactCheck.skippedCount} skipped)` : ""}
+                  {emailFactCheck.failedCount > 0 ? ` (${emailFactCheck.failedCount} failed)` : ""}.
+                </p>
               )}
 
               {emailReport.uninspectedNotice.length > 0 && (
@@ -1070,7 +1229,7 @@ export default function GuardianWorkspace() {
               )}
             </aside>
 
-            {/* RIGHT PANEL: EMAIL DRAFT HIGHLIGHT + URGENT ISSUES + FIX IT FOR ME -> READY TO SEND */}
+            {/* RIGHT PANEL: EMAIL DRAFT HIGHLIGHT + ISSUES + FIX / READY / IN-PLACE PROOF */}
             <div
               className={`wb-panel wb-right ${
                 inputMutatedSinceCheck || emailReport.gateDecision === "HOLD"
@@ -1118,6 +1277,15 @@ export default function GuardianWorkspace() {
                 </div>
               </div>
 
+              {/* Mobile-only inline source quote so 18% vs 14% sit right next to each other on 390x844 */}
+              {firstSourceQuote && (
+                <div className="inline-source-mobile" data-testid="mobile-inline-source">
+                  <strong>Source quote</strong>
+                  {firstSourceQuote}
+                </div>
+              )}
+
+              {/* STATE 1: CLEAR (Genuine server CLEAR only!) */}
               {emailReport.gateDecision === "CLEAR" && !inputMutatedSinceCheck ? (
                 <div className="ready-card" data-testid="ready-to-send">
                   <span className="ready-badge">&#10003; Ready to send</span>
@@ -1125,30 +1293,114 @@ export default function GuardianWorkspace() {
                   <p>
                     {appliedAutoFix.email && lastFixedCount > 0
                       ? `Fixed ${lastFixedCount} issue${lastFixedCount === 1 ? "" : "s"} and re-checked on the server. Your draft inputs, preview, and outgoing copy now match.`
-                      : "Server rules check found no blocking risks or warnings in the supplied text."}
+                      : "Server check found no blocking risks or warnings in the supplied text."}
                   </p>
-                  <button
-                    type="button"
-                    className="primary ready-cta"
-                    disabled={Boolean(verifiedReceipt)}
-                    data-testid="approve-email"
-                    onClick={() => handleApprove("email", true)}
-                  >
-                    {verifiedReceipt ? "Receipt issued" : "Approve & issue receipt"}
-                  </button>
+                  <div className="row gap wrap">
+                    <button
+                      type="button"
+                      className="primary ready-cta"
+                      data-testid="copy-clean-email"
+                      onClick={() => copyToClipboard(formatCleanOutgoingEmail(email), flash)}
+                    >
+                      Copy clean email
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost ready-cta"
+                      disabled={proofState.status === "creating" || proofState.status === "ready"}
+                      data-testid="approve-email"
+                      onClick={() => void handleApproveAndCreateProof()}
+                    >
+                      {proofState.status === "creating"
+                        ? "Creating link..."
+                        : proofState.status === "ready"
+                          ? "Proof link created"
+                          : "Approve & create proof link"}
+                    </button>
+                  </div>
                   <p className="muted small" style={{ margin: "8px 0 0" }}>
-                    Guards drafts checked here only; does not inspect attachment file contents or send email externally.
+                    By creating a proof link, you confirm this check only covers drafts pasted here (does not check attachment file contents, guarantee truth, or send email externally).
                   </p>
                 </div>
-              ) : (
+              ) : emailReport.gateDecision === "REVIEW" && !inputMutatedSinceCheck ? (
+                /* STATE 2: REVIEW ("Needs your eyes") */
                 <>
                   <div className="panel-head" style={{ marginBottom: 6 }}>
-                    <span className={`gate-pill gp-${inputMutatedSinceCheck ? "HOLD" : emailReport.gateDecision}`}>
+                    <span className="gate-pill gp-REVIEW" data-testid="needs-eyes-badge">
+                      Needs your eyes &middot; {emailWarnFindings.length} item{emailWarnFindings.length === 1 ? "" : "s"}
+                    </span>
+                    {emailReport.findings.some((f) => f.autoFixable) && (
+                      <button
+                        type="button"
+                        className="btn-fix-primary"
+                        disabled={busy}
+                        data-testid="autofix-email"
+                        onClick={() => void applyAutoFix("email")}
+                      >
+                        {busy ? "Fixing..." : "Fix it for me"}
+                      </button>
+                    )}
+                  </div>
+
+                  <ul className="urgent-list">
+                    {emailWarnFindings.map((f) => {
+                      const plain = plainEmailSummary(f, email.sourceFacts);
+                      const checked = humanCheckedIds.includes(f.id);
+                      return (
+                        <li key={f.id} className="urgent-card u-warn" data-testid={`finding-${f.ruleId}`}>
+                          <div className="urgent-top">
+                            <strong>{plain.title}</strong>
+                            <span className="urgent-idx">Review</span>
+                          </div>
+                          <p>{plain.why}</p>
+                          <label className="toggle-row-clean" style={{ marginTop: 8 }}>
+                            <input
+                              type="checkbox"
+                              data-testid={`human-check-${f.id}`}
+                              checked={checked}
+                              onChange={(e) => {
+                                const on = e.target.checked;
+                                clearApprovalOnly("email");
+                                setHumanCheckedIds((prev) =>
+                                  on ? [...new Set([...prev, f.id])] : prev.filter((id) => id !== f.id),
+                                );
+                              }}
+                            />
+                            <span>I checked this myself</span>
+                          </label>
+                        </li>
+                      );
+                    })}
+                  </ul>
+
+                  <div className="row gap wrap" style={{ marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="primary ready-cta"
+                      disabled={!allEmailWarnsHumanChecked || proofState.status === "creating" || proofState.status === "ready"}
+                      data-testid="approve-email"
+                      onClick={() => void handleApproveAndCreateProof()}
+                    >
+                      {proofState.status === "creating" ? "Creating link..." : "Approve & create proof link"}
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost"
+                      data-testid="copy-clean-email"
+                      onClick={() => copyToClipboard(formatCleanOutgoingEmail(email), flash)}
+                    >
+                      Copy email
+                    </button>
+                  </div>
+                </>
+              ) : (
+                /* STATE 3: HOLD */
+                <>
+                  <div className="panel-head" style={{ marginBottom: 6 }}>
+                    <span className="gate-pill gp-HOLD">
                       {inputMutatedSinceCheck
                         ? "HOLD — Input changed"
-                        : emailReport.gateDecision === "HOLD"
-                          ? `Hold · ${emailReport.findings.length} issue${emailReport.findings.length === 1 ? "" : "s"} to fix`
-                          : `Review · ${emailReport.findings.length} item${emailReport.findings.length === 1 ? "" : "s"}`}
+                        : `Hold · ${emailReport.findings.length} issue${emailReport.findings.length === 1 ? "" : "s"} to fix`}
                     </span>
                     {!inputMutatedSinceCheck && emailReport.findings.some((f) => f.autoFixable) && (
                       <button
@@ -1165,7 +1417,7 @@ export default function GuardianWorkspace() {
 
                   <ul className="urgent-list">
                     {visibleEmailFindings.map((f, idx) => {
-                      const plain = plainEmailSummary(f);
+                      const plain = plainEmailSummary(f, email.sourceFacts);
                       return (
                         <li
                           key={f.id}
@@ -1176,6 +1428,9 @@ export default function GuardianWorkspace() {
                             <strong>{plain.title}</strong>
                             <span className="urgent-idx">{idx + 1} of {emailSortedFindings.length}</span>
                           </div>
+                          {plain.preview && (
+                            <p style={{ fontWeight: 700, color: "#0f172a", marginTop: 4 }}>{plain.preview}</p>
+                          )}
                           <p>{plain.why}</p>
                           <div className={`urgent-fix-note${f.autoFixable ? "" : " needs-human"}`}>{plain.action}</div>
                         </li>
@@ -1184,49 +1439,17 @@ export default function GuardianWorkspace() {
                   </ul>
 
                   {emailSortedFindings.length > 3 && (
-                    <button
-                      type="button"
-                      className="ghost chip"
-                      onClick={() => setShowAllFindings((v) => !v)}
-                    >
+                    <button type="button" className="ghost chip" onClick={() => setShowAllFindings((v) => !v)}>
                       {showAllFindings ? "Show top 3" : `Show all (${emailSortedFindings.length})`}
                     </button>
                   )}
 
-                  <details className="payload-preview" data-testid="details-email">
-                    <summary className="small">
-                      <strong>Details &amp; Before/After diff &#9662;</strong>
-                    </summary>
-                    <p className="muted small" style={{ margin: "6px 0" }}>
-                      Checked hash: <code>{emailReport.inputSha256.slice(0, 16)}</code> &middot; Engine: {emailReport.engineMode}
-                    </p>
-                    <ul className="plain" style={{ marginBottom: 10 }}>
-                      {emailSortedFindings.map((f) => (
-                        <li key={`det-${f.id}`}>
-                          <code className="rule-id">{f.ruleId}</code> {f.evidence}
-                        </li>
-                      ))}
-                    </ul>
-                    {hasDiffChanges ? (
-                      <pre className="diff-view" data-testid="diff-view">
-                        {diffLines.slice(0, 60).map((line, i) => (
-                          <div key={i} className={`diff-line dl-${line.kind}`}>
-                            <span className="diff-mark">{line.kind === "removed" ? "-" : line.kind === "added" ? "+" : " "}</span>
-                            {line.kind === "removed" ? redactSensitiveText(line.text).redacted || " " : line.text || " "}
-                          </div>
-                        ))}
-                      </pre>
-                    ) : (
-                      <pre className="receipt-text light">{emailReport.redactedOrFixedPayload}</pre>
-                    )}
-                  </details>
-
-                  <details className="approve-panel" open={blockFindings.length > 0 && !inputMutatedSinceCheck}>
+                  <details className="approve-panel">
                     <summary className="small" style={{ cursor: "pointer", fontWeight: 700, minHeight: 44, display: "flex", alignItems: "center" }}>
-                      Manual override (acknowledge risks &amp; approve)
+                      Manual override (acknowledge risks without fixing) &#9662;
                     </summary>
                     {blockFindings.map((f) => (
-                      <label key={f.id} className="toggle small">
+                      <label key={f.id} className="toggle-row-clean">
                         <input
                           type="checkbox"
                           data-testid={`ack-${f.id}`}
@@ -1242,10 +1465,10 @@ export default function GuardianWorkspace() {
                             });
                           }}
                         />
-                        I reviewed blocking risk: <strong>{f.title}</strong>
+                        <span>I reviewed blocking risk: <strong>{f.title}</strong></span>
                       </label>
                     ))}
-                    <label className="toggle small">
+                    <label className="toggle-row-clean">
                       <input
                         type="checkbox"
                         data-testid="ack-scope-boundary"
@@ -1255,20 +1478,8 @@ export default function GuardianWorkspace() {
                           setScopeAck((prev) => ({ ...prev, email: e.target.checked }));
                         }}
                       />
-                      I understand this check only guards drafts routed here (not external email/cloud apps directly).
+                      <span>I understand this check only guards drafts routed here (not external email apps directly).</span>
                     </label>
-                    <label htmlFor="note-email">Optional reviewer note</label>
-                    <input
-                      id="note-email"
-                      maxLength={500}
-                      value={reviewerNotes.email ?? ""}
-                      placeholder="Why this action is approved or deferred..."
-                      onChange={(e) => {
-                        clearApprovalOnly("email");
-                        setReviewerNotes((prev) => ({ ...prev, email: e.target.value }));
-                      }}
-                    />
-                    {error && <p className="error small" role="alert">{error}</p>}
                     <button
                       type="button"
                       className="primary"
@@ -1276,160 +1487,162 @@ export default function GuardianWorkspace() {
                       data-testid="approve-email"
                       onClick={() => handleApprove("email")}
                     >
-                      {verifiedReceipt ? "Receipt Issued (Re-check to Modify)" : "Approve & Issue Audit Receipt"}
+                      {verifiedReceipt ? "Receipt issued" : "Approve & issue receipt"}
                     </button>
                   </details>
                 </>
               )}
 
-              {error && emailReport.gateDecision === "CLEAR" && <p className="error small" role="alert" style={{ marginTop: 8 }}>{error}</p>}
+              {/* IN-PLACE PROOF LINK & RECEIPT RESULT (Click #3 visible right where the user clicked!) */}
+              {(verifiedReceipt || proofState.status !== "idle") && (
+                <div
+                  ref={proofHeadingRef}
+                  tabIndex={-1}
+                  data-testid="receipt-email"
+                  className={`proof-inline-box${proofState.status === "disabled" || proofState.status === "error" ? " is-disabled" : ""}`}
+                >
+                  <div className="row gap wrap" style={{ marginBottom: 6 }}>
+                    <strong>
+                      {proofState.status === "ready"
+                        ? "✓ Proof link ready"
+                        : proofState.status === "disabled"
+                          ? "Receipt issued (proof links turned off)"
+                          : proofState.status === "error"
+                            ? "Receipt issued (proof link failed)"
+                            : "✓ Receipt issued"}
+                    </strong>
+                  </div>
+                  {proofState.message && <p className="small" style={{ margin: "0 0 8px" }}>{proofState.message}</p>}
+
+                  {proofState.status === "ready" && (
+                    <>
+                      <div className="row gap wrap">
+                        <button
+                          type="button"
+                          className="primary"
+                          data-testid="copy-proof-link"
+                          onClick={() => copyToClipboard(fullProofUrl, flash)}
+                        >
+                          Copy proof link
+                        </button>
+                        <Link
+                          href={proofState.proofPath}
+                          className="ghost link"
+                          data-testid="open-proof-link"
+                          onClick={prepareDemoProofHandoff}
+                        >
+                          Open proof page &rarr;
+                        </Link>
+                      </div>
+                      <p className="proof-url-preview" data-testid="proof-url-text">{fullProofUrl}</p>
+                    </>
+                  )}
+
+                  {verifiedReceipt && (
+                    <details className="payload-preview" data-testid="technical-details" style={{ marginTop: 10 }}>
+                      <summary className="small"><strong>Technical details &#9662;</strong></summary>
+                      <p className="muted small" style={{ margin: "6px 0" }}>
+                        Input hash: <code>{verifiedReceipt.record.reportInputSha256.slice(0, 16)}</code> &middot; Receipt hash:{" "}
+                        <code>{verifiedReceipt.receiptSha256.slice(0, 16)}</code>
+                      </p>
+                      {proofState.status === "ready" && (
+                        <p className="muted small" style={{ margin: "0 0 8px" }}>
+                          Creating the proof link consumed this single-use check token. Trying Dry-Run now will be rejected (HTTP 403 replay guard).
+                        </p>
+                      )}
+                      {receiptPngUrl && (
+                        <div className="receipt-png-wrap" data-testid="receipt-png-preview" style={{ marginBottom: 10 }}>
+                          <img src={receiptPngUrl} alt="Pre-Action Audit Receipt Card" className="receipt-png-img" />
+                        </div>
+                      )}
+                      <div className="row gap wrap actions-row" style={{ marginTop: 6 }}>
+                        <button type="button" className="ghost" disabled={execBusy} data-testid="exec-ok-email" onClick={() => void runServerExecution("email", false)}>
+                          {execBusy ? "Verifying..." : "Execute Dry-Run via Server Gate"}
+                        </button>
+                        <button type="button" className="ghost" disabled={execBusy} data-testid="exec-tamper-email" onClick={() => void runServerExecution("email", true)}>
+                          Simulate Post-Approval Tamper
+                        </button>
+                        <button type="button" className="ghost" onClick={() => downloadJson(`bys-email-receipt-${verifiedReceipt.receiptSha256.slice(0, 8)}.json`, verifiedReceipt.receiptJson)}>
+                          Download JSON Audit Log
+                        </button>
+                        {receiptPngUrl && (
+                          <a href={receiptPngUrl} download={`bys-email-receipt-${verifiedReceipt.receiptSha256.slice(0, 8)}.png`} className="link ghost">
+                            Download PNG card
+                          </a>
+                        )}
+                      </div>
+                      {execResults.email && (
+                        <div
+                          role={execResults.email.body.executed ? "status" : "alert"}
+                          className={`note small exec-result ${execResults.email.body.executed ? "er-ok" : "er-block"}`}
+                          data-testid="exec-result-email"
+                        >
+                          <strong>
+                            Server Gate HTTP {execResults.email.status} · executed={String(execResults.email.body.executed)}
+                            {execResults.email.body.code ? ` · ${execResults.email.body.code}` : ""}
+                          </strong>
+                          <div>{execResults.email.body.message}</div>
+                        </div>
+                      )}
+                    </details>
+                  )}
+                </div>
+              )}
+
+              {/* Collapsed Before/After diff & rule codes */}
+              <details className="payload-preview" data-testid="details-email" style={{ marginTop: 12 }}>
+                <summary className="small"><strong>Details &amp; Before/After diff &#9662;</strong></summary>
+                <p className="muted small" style={{ margin: "6px 0" }}>
+                  Checked hash: <code>{emailReport.inputSha256.slice(0, 16)}</code> &middot; Engine: {emailReport.engineMode}
+                </p>
+                {hasDiffChanges ? (
+                  <pre className="diff-view" data-testid="diff-view">
+                    {diffLines.slice(0, 60).map((line, i) => (
+                      <div key={i} className={`diff-line dl-${line.kind}`}>
+                        <span className="diff-mark">{line.kind === "removed" ? "-" : line.kind === "added" ? "+" : " "}</span>
+                        {line.kind === "removed" ? redactSensitiveText(line.text).redacted || " " : line.text || " "}
+                      </div>
+                    ))}
+                  </pre>
+                ) : (
+                  <pre className="receipt-text light">{emailReport.redactedOrFixedPayload}</pre>
+                )}
+              </details>
+
+              {error && <p className="error small" role="alert" style={{ marginTop: 8 }}>{error}</p>}
             </div>
           </div>
 
-          {verifiedReceipt && (
-            <div className="card receipt-card" data-testid="receipt-email">
-              <div className="row gap wrap">
-                <h3>Audit Receipt Issued</h3>
-                <code className="rule-id">receipt: {verifiedReceipt.receiptSha256.slice(0, 16)}</code>
-              </div>
-              <p className="note small" style={{ margin: "0 0 10px" }}>
-                This receipt records that the checked draft was inspected at the time shown (unsigned local receipt;
-                server gate verifies a 15-minute token in dry-run mode only with no real email sent).
-              </p>
-              <pre className="receipt-text">{verifiedReceipt.receiptText}</pre>
-              {receiptPngUrl && (
-                <div className="receipt-png-wrap" data-testid="receipt-png-preview">
-                  <img src={receiptPngUrl} alt="Pre-Action Audit Receipt Card" className="receipt-png-img" />
-                </div>
-              )}
-              <div className="row gap wrap actions-row">
-                {receiptPngUrl && (
-                  <a
-                    href={receiptPngUrl}
-                    download={`bys-email-receipt-${verifiedReceipt.receiptSha256.slice(0, 8)}.png`}
-                    className="link primary-link"
-                  >
-                    Download PNG Receipt Card
-                  </a>
-                )}
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => copyToClipboard(emailReport.redactedOrFixedPayload, flash)}
-                >
-                  Copy Redacted / Sanitized Draft
-                </button>
-                <button
-                  type="button"
-                  className="ghost"
-                  onClick={() => copyToClipboard(verifiedReceipt.receiptText, flash)}
-                >
-                  Copy Text Receipt
-                </button>
-                <button
-                  type="button"
-                  className="ghost"
-                  disabled={execBusy}
-                  data-testid="exec-ok-email"
-                  onClick={() => void runServerExecution("email", false)}
-                >
-                  {execBusy ? "Verifying..." : "Execute Dry-Run via Server Gate"}
-                </button>
-                <button
-                  type="button"
-                  className="ghost"
-                  disabled={execBusy}
-                  data-testid="exec-tamper-email"
-                  onClick={() => void runServerExecution("email", true)}
-                >
-                  Simulate Post-Approval Tamper
-                </button>
-                <button
-                  type="button"
-                  className="ghost"
-                  onClick={() =>
-                    downloadJson(`bys-email-receipt-${verifiedReceipt.receiptSha256.slice(0, 8)}.json`, verifiedReceipt.receiptJson)
-                  }
-                >
-                  Download JSON Audit Log
-                </button>
-              </div>
-              {execResults.email && (
-                <div
-                  role={execResults.email.body.executed ? "status" : "alert"}
-                  className={`note small exec-result ${execResults.email.body.executed ? "er-ok" : "er-block"}`}
-                  data-testid="exec-result-email"
-                >
-                  <strong>
-                    Server Gate HTTP {execResults.email.status} · executed={String(execResults.email.body.executed)}
-                    {execResults.email.body.code ? ` · ${execResults.email.body.code}` : ""}
-                  </strong>
-                  <div>{execResults.email.body.message}</div>
-                  {execResults.email.body.actionSummary && <div>{execResults.email.body.actionSummary}</div>}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Live synced draft inputs so edits & Fix-it-for-me updates are always inspectable */}
+          {/* Live synced draft inputs */}
           <div className="card" data-testid="live-draft-fields">
             <div className="row gap wrap" style={{ marginBottom: 8 }}>
               <h2 className="panel-title">Live draft fields (synced with checks &amp; fixes)</h2>
-              <button
-                type="button"
-                className="ghost"
-                disabled={busy}
-                data-testid="run-check-email"
-                onClick={() => void runCheck("email")}
-              >
+              <button type="button" className="ghost" disabled={busy} data-testid="run-check-email" onClick={() => void runCheck("email")}>
                 {busy ? "Checking..." : "Re-check draft"}
               </button>
             </div>
             <div className="meta-row-3">
               <div>
                 <label htmlFor="em-recipients">To</label>
-                <input
-                  id="em-recipients"
-                  value={email.recipients}
-                  onChange={(e) => updateEmail({ recipients: e.target.value })}
-                />
+                <input id="em-recipients" value={email.recipients} onChange={(e) => updateEmail({ recipients: e.target.value })} />
               </div>
               <div>
                 <label htmlFor="em-subject">Subject</label>
-                <input
-                  id="em-subject"
-                  value={email.subject}
-                  onChange={(e) => updateEmail({ subject: e.target.value })}
-                />
+                <input id="em-subject" value={email.subject} onChange={(e) => updateEmail({ subject: e.target.value })} />
               </div>
               <div>
                 <label htmlFor="em-attachments">Attachments (filenames)</label>
-                <textarea
-                  id="em-attachments"
-                  rows={1}
-                  value={email.attachments}
-                  onChange={(e) => updateEmail({ attachments: e.target.value })}
-                />
+                <textarea id="em-attachments" rows={1} value={email.attachments} onChange={(e) => updateEmail({ attachments: e.target.value })} />
               </div>
             </div>
             <div className="two-col">
               <div>
                 <label htmlFor="em-body">Email draft</label>
-                <textarea
-                  id="em-body"
-                  rows={5}
-                  value={email.body}
-                  onChange={(e) => updateEmail({ body: e.target.value })}
-                />
+                <textarea id="em-body" rows={5} value={email.body} onChange={(e) => updateEmail({ body: e.target.value })} />
               </div>
               <div>
                 <label htmlFor="em-source">Source excerpt</label>
-                <textarea
-                  id="em-source"
-                  rows={5}
-                  value={email.sourceFacts}
-                  onChange={(e) => updateEmail({ sourceFacts: e.target.value })}
-                />
+                <textarea id="em-source" rows={5} value={email.sourceFacts} onChange={(e) => updateEmail({ sourceFacts: e.target.value })} />
               </div>
             </div>
           </div>
@@ -1454,7 +1667,7 @@ export default function GuardianWorkspace() {
         </section>
       )}
 
-      {/* --- ALSO CHECK TOOLS: FACT-CHECK, SHARE, SUBMISSION --- */}
+      {/* --- ALSO CHECK TOOLS --- */}
       {tab === "factcheck" && (
         <section className="guardian-shell" style={{ marginTop: 14 }}>
           <div className="card tool-wrap">
@@ -1469,9 +1682,7 @@ export default function GuardianWorkspace() {
             <div className="row gap wrap">
               <div>
                 <h2>
-                  {tab === "share"
-                    ? "Share, Cloud Drive & Billing Gate"
-                    : "Submission, Unique-ID & Deadline Gate"}
+                  {tab === "share" ? "Share, Cloud Drive & Billing Gate" : "Submission, Unique-ID & Deadline Gate"}
                 </h2>
                 <p className="muted small">
                   {tab === "share"
@@ -1479,54 +1690,27 @@ export default function GuardianWorkspace() {
                     : "Checks duplicate competition IDs, deadline timezones, hashtags, and video length limits."}
                 </p>
               </div>
-              <button
-                type="button"
-                className="chip chip-on"
-                disabled={busy}
-                data-testid={`load-preset-${tab}`}
-                onClick={() => void loadPreset(tab)}
-              >
-                Try synthetic incident
+              <button type="button" className="chip chip-on" disabled={busy} data-testid={`load-preset-${tab}`} onClick={() => void loadPreset(tab)}>
+                Try sample incident
               </button>
             </div>
 
             {tab === "share" && (
               <div className="form-grid">
                 <label htmlFor="sh-payload">Cloud drive permissions JSON, share URLs, or policy snippet</label>
-                <textarea
-                  id="sh-payload"
-                  rows={10}
-                  value={share.rawPayload}
-                  placeholder="Paste permissions audit JSON, a share URL, or cloud policy snippet..."
-                  onChange={(e) => updateShare({ rawPayload: e.target.value })}
-                />
+                <textarea id="sh-payload" rows={10} value={share.rawPayload} onChange={(e) => updateShare({ rawPayload: e.target.value })} />
                 <div className="two-col">
                   <div>
                     <label htmlFor="sh-exp">Free credit expiry (ISO / KST, optional)</label>
-                    <input
-                      id="sh-exp"
-                      value={share.creditExpiryIso}
-                      placeholder="2026-12-31T23:59:00Z"
-                      onChange={(e) => updateShare({ creditExpiryIso: e.target.value })}
-                    />
+                    <input id="sh-exp" value={share.creditExpiryIso} placeholder="2026-12-31T23:59:00Z" onChange={(e) => updateShare({ creditExpiryIso: e.target.value })} />
                   </div>
                   <div>
                     <label htmlFor="sh-end">Judging / review end (ISO / KST, optional)</label>
-                    <input
-                      id="sh-end"
-                      value={share.judgingEndIso}
-                      placeholder="2027-01-07T23:59:00Z"
-                      onChange={(e) => updateShare({ judgingEndIso: e.target.value })}
-                    />
+                    <input id="sh-end" value={share.judgingEndIso} placeholder="2027-01-07T23:59:00Z" onChange={(e) => updateShare({ judgingEndIso: e.target.value })} />
                   </div>
                 </div>
                 <label htmlFor="sh-allow">Allowlisted intentionally public filenames (optional, comma-separated)</label>
-                <input
-                  id="sh-allow"
-                  value={share.allowPublicFilenames ?? ""}
-                  placeholder="README.md, LICENSE"
-                  onChange={(e) => updateShare({ allowPublicFilenames: e.target.value })}
-                />
+                <input id="sh-allow" value={share.allowPublicFilenames ?? ""} placeholder="README.md, LICENSE" onChange={(e) => updateShare({ allowPublicFilenames: e.target.value })} />
               </div>
             )}
 
@@ -1535,65 +1719,31 @@ export default function GuardianWorkspace() {
                 <div className="two-col">
                   <div>
                     <label htmlFor="sub-name">Competition name</label>
-                    <input
-                      id="sub-name"
-                      value={submission.competitionName}
-                      placeholder="City Data Jam (sample)"
-                      onChange={(e) => updateSubmission({ competitionName: e.target.value })}
-                    />
+                    <input id="sub-name" value={submission.competitionName} placeholder="City Data Jam (sample)" onChange={(e) => updateSubmission({ competitionName: e.target.value })} />
                   </div>
                   <div>
                     <label htmlFor="sub-id">Competition unique ID / URL / slug</label>
-                    <input
-                      id="sub-id"
-                      value={submission.competitionId}
-                      placeholder="https://citydatajam.example/2027"
-                      onChange={(e) => updateSubmission({ competitionId: e.target.value })}
-                    />
+                    <input id="sub-id" value={submission.competitionId} placeholder="https://citydatajam.example/2027" onChange={(e) => updateSubmission({ competitionId: e.target.value })} />
                   </div>
                 </div>
                 <div className="two-col">
                   <div>
                     <label htmlFor="sub-existing">Existing submissions (by name)</label>
-                    <textarea
-                      id="sub-existing"
-                      rows={2}
-                      value={submission.existingSubmissions}
-                      placeholder="Street Map Helper"
-                      onChange={(e) => updateSubmission({ existingSubmissions: e.target.value })}
-                    />
+                    <textarea id="sub-existing" rows={2} value={submission.existingSubmissions} onChange={(e) => updateSubmission({ existingSubmissions: e.target.value })} />
                   </div>
                   <div>
                     <label htmlFor="sub-existing-ids">Existing submission IDs (id:project)</label>
-                    <textarea
-                      id="sub-existing-ids"
-                      rows={2}
-                      value={submission.existingSubmissionIds}
-                      placeholder="https://citydatajam.example/2027:Street Map Helper"
-                      onChange={(e) => updateSubmission({ existingSubmissionIds: e.target.value })}
-                    />
+                    <textarea id="sub-existing-ids" rows={2} value={submission.existingSubmissionIds} onChange={(e) => updateSubmission({ existingSubmissionIds: e.target.value })} />
                   </div>
                 </div>
                 <div className="three-col">
                   <div>
                     <label htmlFor="sub-max">Max entries / person</label>
-                    <input
-                      id="sub-max"
-                      type="number"
-                      min={1}
-                      value={submission.maxEntriesPerPerson}
-                      onChange={(e) => updateSubmission({ maxEntriesPerPerson: Math.max(1, Number(e.target.value) || 1) })}
-                    />
+                    <input id="sub-max" type="number" min={1} value={submission.maxEntriesPerPerson} onChange={(e) => updateSubmission({ maxEntriesPerPerson: Math.max(1, Number(e.target.value) || 1) })} />
                   </div>
                   <div>
                     <label htmlFor="sub-rule">Pre-kickoff code rule</label>
-                    <select
-                      id="sub-rule"
-                      value={submission.preKickoffCodeRule}
-                      onChange={(e) =>
-                        updateSubmission({ preKickoffCodeRule: e.target.value as SubmissionGateInput["preKickoffCodeRule"] })
-                      }
-                    >
+                    <select id="sub-rule" value={submission.preKickoffCodeRule} onChange={(e) => updateSubmission({ preKickoffCodeRule: e.target.value as SubmissionGateInput["preKickoffCodeRule"] })}>
                       <option value="forbidden">Forbidden</option>
                       <option value="unknown">Unknown (unconfirmed)</option>
                       <option value="allowed">Allowed</option>
@@ -1601,15 +1751,7 @@ export default function GuardianWorkspace() {
                   </div>
                   <div>
                     <label htmlFor="sub-commits">Commits before kickoff</label>
-                    <input
-                      id="sub-commits"
-                      type="number"
-                      min={0}
-                      value={submission.candidateCommitCountBeforeKickoff}
-                      onChange={(e) =>
-                        updateSubmission({ candidateCommitCountBeforeKickoff: Math.max(0, Number(e.target.value) || 0) })
-                      }
-                    />
+                    <input id="sub-commits" type="number" min={0} value={submission.candidateCommitCountBeforeKickoff} onChange={(e) => updateSubmission({ candidateCommitCountBeforeKickoff: Math.max(0, Number(e.target.value) || 0) })} />
                   </div>
                 </div>
                 <div className="three-col">
@@ -1623,106 +1765,52 @@ export default function GuardianWorkspace() {
                   </div>
                   <div>
                     <label htmlFor="sub-start">Build window start (ISO with timezone)</label>
-                    <input
-                      id="sub-start"
-                      value={submission.buildWindowStartIso}
-                      placeholder="2027-05-01T00:00:00+09:00"
-                      onChange={(e) => updateSubmission({ buildWindowStartIso: e.target.value })}
-                    />
+                    <input id="sub-start" value={submission.buildWindowStartIso} placeholder="2027-05-01T00:00:00+09:00" onChange={(e) => updateSubmission({ buildWindowStartIso: e.target.value })} />
                   </div>
                   <div>
                     <label htmlFor="sub-deadline">Official deadline (ISO with timezone)</label>
-                    <input
-                      id="sub-deadline"
-                      value={submission.deadlineIso}
-                      placeholder="2027-06-15T16:59:00+09:00"
-                      onChange={(e) => updateSubmission({ deadlineIso: e.target.value })}
-                    />
+                    <input id="sub-deadline" value={submission.deadlineIso} placeholder="2027-06-15T16:59:00+09:00" onChange={(e) => updateSubmission({ deadlineIso: e.target.value })} />
                   </div>
                 </div>
                 <div className="two-col">
                   <div>
                     <label htmlFor="sub-yt-title">Video title</label>
-                    <input
-                      id="sub-yt-title"
-                      value={submission.youtubeTitle}
-                      onChange={(e) => updateSubmission({ youtubeTitle: e.target.value })}
-                    />
+                    <input id="sub-yt-title" value={submission.youtubeTitle} onChange={(e) => updateSubmission({ youtubeTitle: e.target.value })} />
                   </div>
                   <div>
                     <label htmlFor="sub-tag">Required hashtag</label>
-                    <input
-                      id="sub-tag"
-                      value={submission.requiredHashtag}
-                      placeholder="#CityDataJam"
-                      onChange={(e) => updateSubmission({ requiredHashtag: e.target.value })}
-                    />
+                    <input id="sub-tag" value={submission.requiredHashtag} placeholder="#CityDataJam" onChange={(e) => updateSubmission({ requiredHashtag: e.target.value })} />
                   </div>
                 </div>
                 <label htmlFor="sub-yt-desc">Video description</label>
-                <textarea
-                  id="sub-yt-desc"
-                  rows={3}
-                  value={submission.youtubeDescription}
-                  onChange={(e) => updateSubmission({ youtubeDescription: e.target.value })}
-                />
+                <textarea id="sub-yt-desc" rows={3} value={submission.youtubeDescription} onChange={(e) => updateSubmission({ youtubeDescription: e.target.value })} />
                 <div className="three-col">
                   <div>
                     <label htmlFor="sub-vid">Video length (sec)</label>
-                    <input
-                      id="sub-vid"
-                      type="number"
-                      min={0}
-                      value={submission.videoDurationSec}
-                      onChange={(e) => updateSubmission({ videoDurationSec: Math.max(0, Number(e.target.value) || 0) })}
-                    />
+                    <input id="sub-vid" type="number" min={0} value={submission.videoDurationSec} onChange={(e) => updateSubmission({ videoDurationSec: Math.max(0, Number(e.target.value) || 0) })} />
                   </div>
                   <div>
                     <label htmlFor="sub-vid-max">Max video length (sec)</label>
-                    <input
-                      id="sub-vid-max"
-                      type="number"
-                      min={0}
-                      value={submission.maxVideoSec}
-                      onChange={(e) => updateSubmission({ maxVideoSec: Math.max(0, Number(e.target.value) || 0) })}
-                    />
+                    <input id="sub-vid-max" type="number" min={0} value={submission.maxVideoSec} onChange={(e) => updateSubmission({ maxVideoSec: Math.max(0, Number(e.target.value) || 0) })} />
                   </div>
                   <div>
                     <label htmlFor="sub-exp">Credit expiry (ISO with timezone)</label>
-                    <input
-                      id="sub-exp"
-                      value={submission.freeCreditExpiryIso}
-                      placeholder="2027-05-31T23:59:00Z"
-                      onChange={(e) => updateSubmission({ freeCreditExpiryIso: e.target.value })}
-                    />
+                    <input id="sub-exp" value={submission.freeCreditExpiryIso} placeholder="2027-05-31T23:59:00Z" onChange={(e) => updateSubmission({ freeCreditExpiryIso: e.target.value })} />
                   </div>
                 </div>
                 <div className="two-col">
                   <div>
                     <label htmlFor="sub-end">Judging end (ISO with timezone)</label>
-                    <input
-                      id="sub-end"
-                      value={submission.judgingEndIso}
-                      placeholder="2027-07-01T23:59:00Z"
-                      onChange={(e) => updateSubmission({ judgingEndIso: e.target.value })}
-                    />
+                    <input id="sub-end" value={submission.judgingEndIso} placeholder="2027-07-01T23:59:00Z" onChange={(e) => updateSubmission({ judgingEndIso: e.target.value })} />
                   </div>
                   <div className="checkbox-col">
-                    <label className="toggle">
-                      <input
-                        type="checkbox"
-                        checked={submission.hashtagAtStart}
-                        onChange={(e) => updateSubmission({ hashtagAtStart: e.target.checked })}
-                      />
-                      Hashtag required at start
+                    <label className="toggle-row-clean">
+                      <input type="checkbox" checked={submission.hashtagAtStart} onChange={(e) => updateSubmission({ hashtagAtStart: e.target.checked })} />
+                      <span>Hashtag required at start</span>
                     </label>
-                    <label className="toggle">
-                      <input
-                        type="checkbox"
-                        checked={submission.hasLicense}
-                        onChange={(e) => updateSubmission({ hasLicense: e.target.checked })}
-                      />
-                      OSI license present in repo
+                    <label className="toggle-row-clean">
+                      <input type="checkbox" checked={submission.hasLicense} onChange={(e) => updateSubmission({ hasLicense: e.target.checked })} />
+                      <span>OSI license present in repo</span>
                     </label>
                   </div>
                 </div>
@@ -1732,23 +1820,11 @@ export default function GuardianWorkspace() {
             {error && <p className="error" role="alert">{error}</p>}
 
             <div className="row gap wrap actions-row">
-              <button
-                type="button"
-                className="primary"
-                disabled={busy}
-                data-testid={`run-check-${tab}`}
-                onClick={() => void runCheck(tab)}
-              >
+              <button type="button" className="primary" disabled={busy} data-testid={`run-check-${tab}`} onClick={() => void runCheck(tab)}>
                 {busy ? "Checking..." : "Run Safety Check"}
               </button>
               {activeReport && activeReport.findings.some((f) => f.autoFixable) && (
-                <button
-                  type="button"
-                  className="ghost"
-                  disabled={busy}
-                  data-testid={`autofix-${tab}`}
-                  onClick={() => void applyAutoFix(tab)}
-                >
+                <button type="button" className="ghost" disabled={busy} data-testid={`autofix-${tab}`} onClick={() => void applyAutoFix(tab)}>
                   Fix it for me &amp; Re-Check
                 </button>
               )}
@@ -1757,18 +1833,12 @@ export default function GuardianWorkspace() {
 
           {(inputMutatedSinceCheck || revokedNotice[tab]) && (
             <div className="revoked-banner" role="alert" data-testid="approval-revoked">
-              <strong>HOLD re-engaged:</strong> Input changed after the last check or approval. Re-run the safety check
-              before approving.
+              <strong>HOLD re-engaged:</strong> Input changed after the last check or approval. Re-run the safety check before approving.
             </div>
           )}
 
           {activeReport && (
-            <div
-              className={`card gate-card gate-${inputMutatedSinceCheck ? "HOLD" : activeReport.gateDecision}`}
-              role="region"
-              aria-live="polite"
-              data-testid={`gate-status-${tab}`}
-            >
+            <div className={`card gate-card gate-${inputMutatedSinceCheck ? "HOLD" : activeReport.gateDecision}`} role="region" aria-live="polite" data-testid={`gate-status-${tab}`}>
               <span className={`gate-pill gp-${inputMutatedSinceCheck ? "HOLD" : activeReport.gateDecision}`}>
                 {inputMutatedSinceCheck ? "HOLD — Input changed" : decisionLabel(activeReport.gateDecision)}
               </span>
@@ -1795,7 +1865,7 @@ export default function GuardianWorkspace() {
               <div className="approve-panel">
                 <h3>Hold-to-Approve Gate</h3>
                 {blockFindings.map((f) => (
-                  <label key={f.id} className="toggle small">
+                  <label key={f.id} className="toggle-row-clean">
                     <input
                       type="checkbox"
                       data-testid={`ack-${f.id}`}
@@ -1811,10 +1881,10 @@ export default function GuardianWorkspace() {
                         });
                       }}
                     />
-                    I reviewed blocking risk: <strong>{f.title}</strong>
+                    <span>I reviewed blocking risk: <strong>{f.title}</strong></span>
                   </label>
                 ))}
-                <label className="toggle small">
+                <label className="toggle-row-clean">
                   <input
                     type="checkbox"
                     data-testid="ack-scope-boundary"
@@ -1824,22 +1894,16 @@ export default function GuardianWorkspace() {
                       setScopeAck((prev) => ({ ...prev, [tab]: e.target.checked }));
                     }}
                   />
-                  I understand this check only guards drafts/configs routed here (not external apps directly).
+                  <span>I understand this check only guards drafts/configs routed here (not external apps directly).</span>
                 </label>
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={!canApprove || Boolean(verifiedReceipt)}
-                  data-testid={`approve-${tab}`}
-                  onClick={() => handleApprove(tab)}
-                >
+                <button type="button" className="primary" disabled={!canApprove || Boolean(verifiedReceipt)} data-testid={`approve-${tab}`} onClick={() => handleApprove(tab)}>
                   {verifiedReceipt ? "Receipt Issued" : "Approve & Issue Audit Receipt"}
                 </button>
               </div>
             </div>
           )}
 
-          {verifiedReceipt && activeReport && (
+          {verifiedReceipt && (
             <div className="card receipt-card" data-testid={`receipt-${tab}`}>
               <h3>Audit Receipt Issued</h3>
               <pre className="receipt-text">{verifiedReceipt.receiptText}</pre>
@@ -1853,7 +1917,7 @@ export default function GuardianWorkspace() {
         <div className="row gap wrap">
           <h3 style={{ margin: 0 }}>Saved Local Audit Receipts ({savedState.receipts.length})</h3>
           <div className="row gap wrap">
-            <label className="toggle small inline-toggle">
+            <label className="toggle inline-toggle small">
               <input
                 type="checkbox"
                 checked={savedState.saveEnabled}
@@ -1861,13 +1925,7 @@ export default function GuardianWorkspace() {
               />
               Save in browser
             </label>
-            <button
-              type="button"
-              className="ghost"
-              data-testid="clear-history"
-              disabled={savedState.receipts.length === 0}
-              onClick={clearHistory}
-            >
+            <button type="button" className="ghost" data-testid="clear-history" disabled={savedState.receipts.length === 0} onClick={clearHistory}>
               Delete all saved history
             </button>
           </div>

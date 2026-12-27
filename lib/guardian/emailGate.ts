@@ -1,7 +1,7 @@
 // Deterministic Pre-Send Email Gate ($0 offline engine).
 // Reuses v1's splitOffline + verifyOffline for Quote-Locked numerical/factual checks against sourceFacts.
 
-import { splitOffline, splitSentences, verifyOffline } from "../claims.ts";
+import { figuresIn, normalize, splitOffline, splitSentences, verifyOffline } from "../claims.ts";
 import { canonicalStringify, sha256Hex } from "./sha256.ts";
 import {
   analyzeSenderField,
@@ -84,6 +84,157 @@ function sanitizeRecipientsHeader(raw: string): string {
   return kept.join(", ");
 }
 
+const YEAR_NUM_RE = /^(1[5-9]\d{2}|20\d{2})$/;
+const METRIC_IGNORE_WORDS = new Set([
+  "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "by", "at", "from", "is", "are", "was", "were",
+  "be", "been", "being", "it", "its", "this", "that", "as", "their", "our", "your", "my", "we", "they", "he", "she",
+  "according", "report", "annual", "quarterly", "made", "up", "total", "year", "years", "last", "next", "more", "less",
+  "than", "about", "roughly", "around", "nearly", "almost", "over", "under", "grew", "grow", "growth", "rose", "rise",
+  "increased", "increase", "fell", "fall", "dropped", "drop", "declined", "decline", "decreased", "decrease", "reached",
+  "changed", "stayed", "held", "kept", "flat", "steady", "million", "billion", "thousand", "percent", "per", "cent",
+  "not", "no", "also", "while", "whereas", "but", "yet", "during", "between", "after", "before", "into", "into",
+  "have", "has", "had", "did", "does", "do", "will", "would", "could", "should", "may", "might", "guaranteed",
+]);
+
+function metricNounsOf(text: string): string[] {
+  return normalize(text)
+    .replace(/[$€£¥₩%]/g, " ")
+    .replace(/[^a-z가-힣\s]/g, " ")
+    .split(/\s+/)
+    .map((w) => w.replace(/(?<=[a-z]{4})s$/, ""))
+    .filter((w) => w.length >= 3 && !METRIC_IGNORE_WORDS.has(w));
+}
+
+function replaceFirstFigureToken(text: string, oldVal: string, newVal: string): { text: string; replaced: boolean } {
+  const escaped = oldVal.replace(/[.]/g, "\\.").replace(/^(\d+)(\.\d+)?$/, (_m, intPart: string, frac?: string) => {
+    const grouped = intPart.length > 3 ? `${intPart}|${intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}` : intPart;
+    return `(?:${grouped})${frac ?? ""}`;
+  });
+  const pattern = new RegExp(`(^|[^\\d.,])${escaped}(?![\\d.,])`);
+  if (!pattern.test(text)) return { text, replaced: false };
+  return { text: text.replace(pattern, (_m, pre: string) => `${pre}${newVal}`), replaced: true };
+}
+
+/**
+ * Strict, unambiguous figure auto-fix.
+ * Only substitutes a figure when:
+ *   1) every metric/subject noun in the clause matches a single source sentence,
+ *   2) the unit matches, and
+ *   3) there is EXACTLY ONE unused candidate figure with that unit in that matched source sentence.
+ * Handles compound clauses ("Revenue grew 18% and subscription revenue was 35%...") independently
+ * without ever pasting the same source figure into two slots.
+ */
+export function safeAutoFixContradictedSentence(sentence: string, safeSource: string): string {
+  const sourceSentences = splitSentences(safeSource);
+  if (sourceSentences.length === 0) return "";
+  const usedSrcFigs = new Set<string>();
+
+  const parts = sentence.split(/(\s+and\s+|\s+while\s+|\s+whereas\s+|,\s+|;\s+)/i);
+  let out = "";
+  let changed = false;
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (i % 2 === 1) {
+      out += part;
+      continue;
+    }
+    const figs = figuresIn(part).filter((f) => !YEAR_NUM_RE.test(f.value));
+    if (figs.length === 0) {
+      out += part;
+      continue;
+    }
+    const clauseNouns = metricNounsOf(part);
+    if (clauseNouns.length === 0) {
+      out += part;
+      continue;
+    }
+    // Find ALL source sentences that contain EVERY metric noun in this clause (prevents Profit -> Revenue!).
+    const matchingSentences = sourceSentences.filter((sen) => {
+      const sNouns = new Set(metricNounsOf(sen));
+      return clauseNouns.every((n) => sNouns.has(n));
+    });
+    // Narrow to source sentences with an exact token overlap score so "subscription revenue" prefers the subscription sentence over general revenue.
+    let targetSentence = "";
+    if (matchingSentences.length === 1) {
+      targetSentence = matchingSentences[0];
+    } else if (matchingSentences.length > 1) {
+      const scored = matchingSentences
+        .map((sen) => {
+          const sNouns = new Set(metricNounsOf(sen));
+          const hits = clauseNouns.filter((n) => sNouns.has(n)).length;
+          return { sen, spec: hits / Math.max(1, sNouns.size), extra: sNouns.size - hits };
+        })
+        .sort((a, b) => b.spec - a.spec || a.extra - b.extra);
+      if (scored[0].spec > scored[1].spec || scored[0].extra < scored[1].extra) {
+        targetSentence = scored[0].sen;
+      }
+    }
+    if (!targetSentence) {
+      out += part;
+      continue;
+    }
+    const srcFigs = figuresIn(targetSentence).filter((f) => !YEAR_NUM_RE.test(f.value));
+    const missingFigs = figs.filter((f) => !srcFigs.some((sf) => sf.value === f.value && sf.unit === f.unit));
+    // Require EXACTLY ONE mismatched figure per clause so we never guess among multiple wrong figures.
+    if (missingFigs.length !== 1) {
+      out += part;
+      continue;
+    }
+    const fig = missingFigs[0];
+    const candidates = srcFigs.filter((sf) => sf.unit === fig.unit && sf.value !== fig.value && !usedSrcFigs.has(`${sf.value}|${sf.unit}`));
+    if (candidates.length !== 1) {
+      out += part;
+      continue;
+    }
+    const cand = candidates[0];
+    const rep = replaceFirstFigureToken(part, fig.value, cand.value);
+    if (rep.replaced) {
+      out += rep.text;
+      usedSrcFigs.add(`${cand.value}|${cand.unit}`);
+      changed = true;
+    } else {
+      out += part;
+    }
+  }
+
+  return changed ? out : "";
+}
+
+const KEY_LINE_STOPWORDS = new Set([
+  "here", "is", "are", "this", "the", "a", "an", "my", "our", "your", "their", "temporary", "temp", "internal",
+  "internally", "test", "testing", "sandbox", "demo", "dev", "staging", "local", "api", "secret", "access",
+  "auth", "private", "key", "keys", "token", "tokens", "password", "pwd", "pw", "pass", "credential", "credentials",
+  "we", "i", "you", "used", "use", "using", "share", "sharing", "shared", "sent", "send", "for", "to", "in",
+  "on", "at", "of", "from", "with", "below", "above", "attached", "also", "please", "note", "fyi", "just",
+]);
+
+function stripBoilerplateSecretLines(rawBody: string): string {
+  const lines = rawBody.split(/\r?\n/);
+  const kept: string[] = [];
+  for (const line of lines) {
+    const hits = detectSensitiveItems(line).filter((h) => h.kind === "secret");
+    if (hits.length === 0) {
+      kept.push(line);
+      continue;
+    }
+    const redactedLine = redactSensitiveText(line).redacted;
+    const withoutTokens = redactedLine.replace(/\[REDACTED_[A-Z0-9_]+\]/g, " ");
+    const remainingWords = withoutTokens
+      .toLowerCase()
+      .replace(/[^a-z0-9가-힣\s]/g, " ")
+      .split(/\s+/)
+      .filter(Boolean);
+    const isBoilerplateOnly = remainingWords.every((w) => KEY_LINE_STOPWORDS.has(w));
+    if (isBoilerplateOnly) {
+      // Drop the entire standalone key-sharing sentence cleanly (1-E).
+      continue;
+    }
+    kept.push(redactedLine);
+  }
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 /** Shared canonical payload shape for deterministic client/server SHA-256 parity. */
 export function normalizeEmailInput(input: EmailGateInput): EmailGateInput {
   return {
@@ -98,11 +249,11 @@ export function normalizeEmailInput(input: EmailGateInput): EmailGateInput {
   };
 }
 
-/** Applies deterministic safe auto-fixes (secret/PII redaction, ouid stripping, CRLF cleanup, and quote-locked fact fixes). */
+/** Applies deterministic safe auto-fixes (secret-line removal/redaction, risky attachment removal, ouid stripping, CRLF cleanup, and unambiguous 1-to-1 fact fixes). */
 export function autoFixEmailInput(input: EmailGateInput): { next: EmailGateInput; changed: boolean } {
   const norm = normalizeEmailInput(input);
   let nextSubject = stripOuidParams(redactSensitiveText(stripHeaderCrlf(norm.subject)).redacted).cleaned;
-  let nextBody = stripOuidParams(redactSensitiveText(norm.body).redacted).cleaned;
+  let nextBody = stripOuidParams(stripBoilerplateSecretLines(norm.body)).cleaned;
   const nextSender = stripOuidParams(redactSensitiveText(stripHeaderCrlf(norm.senderEmail)).redacted).cleaned;
   const nextRecipients = stripOuidParams(redactSensitiveText(sanitizeRecipientsHeader(norm.recipients)).redacted).cleaned;
   const nextAttachments = splitLines(norm.attachments)
@@ -114,7 +265,7 @@ export function autoFixEmailInput(input: EmailGateInput): { next: EmailGateInput
     .filter(Boolean)
     .join("\n");
 
-  // Apply factual contradiction fixes against redacted sourceFacts (never leak secret digits into explanation/fix).
+  // Apply ONLY unambiguous 1-to-1 metric/figure fixes (never invent or cross-apply Profit <- Revenue!).
   if (norm.sourceFacts.trim()) {
     const safeSource = redactSensitiveText(norm.sourceFacts).redacted;
     const claims = splitOffline(nextBody);
@@ -128,8 +279,10 @@ export function autoFixEmailInput(input: EmailGateInput): { next: EmailGateInput
 
     for (const c of candidates) {
       const res = verifyOffline(c.text, safeSource);
-      if (res.verdict !== "contradicted" || !res.fix) continue;
-      const safeFix = stripOuidParams(redactSensitiveText(res.fix).redacted).cleaned;
+      if (res.verdict !== "contradicted") continue;
+      const strictFix = safeAutoFixContradictedSentence(c.text, safeSource);
+      if (!strictFix) continue;
+      const safeFix = stripOuidParams(redactSensitiveText(strictFix).redacted).cleaned;
       if (nextBody.includes(c.text)) {
         nextBody = nextBody.replace(c.text, safeFix);
       }
@@ -137,8 +290,11 @@ export function autoFixEmailInput(input: EmailGateInput): { next: EmailGateInput
 
     if (nextSubject.trim().length >= 25 || /[\d"“'‘]/.test(nextSubject)) {
       const sRes = verifyOffline(nextSubject, safeSource);
-      if (sRes.verdict === "contradicted" && sRes.fix) {
-        nextSubject = stripOuidParams(redactSensitiveText(stripHeaderCrlf(sRes.fix)).redacted).cleaned;
+      if (sRes.verdict === "contradicted") {
+        const strictFix = safeAutoFixContradictedSentence(nextSubject, safeSource);
+        if (strictFix) {
+          nextSubject = stripOuidParams(redactSensitiveText(stripHeaderCrlf(strictFix)).redacted).cleaned;
+        }
       }
     }
   }
@@ -440,7 +596,8 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
         const safeQuote = stripOuidParams(redactSensitiveText(res.quote || c.text).redacted).cleaned;
         const safeClaimText = stripOuidParams(redactSensitiveText(c.text).redacted).cleaned;
         const safeExplanation = stripOuidParams(redactSensitiveText(res.explanation).redacted).cleaned;
-        const safeFix = res.fix ? stripOuidParams(redactSensitiveText(res.fix).redacted).cleaned : "";
+        const strictFix = safeAutoFixContradictedSentence(c.text, safeSource);
+        const safeFix = strictFix ? stripOuidParams(redactSensitiveText(strictFix).redacted).cleaned : "";
         findings.push({
           id: `em-fact-${factIdx}`,
           workflow: "email",
@@ -449,7 +606,7 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
           title: c.target === "subject" ? "Email subject contradicts the provided source" : "Email claim contradicts the provided source",
           evidence: safeQuote,
           explanation: `Draft states "${safeClaimText}" — ${safeExplanation}`,
-          suggestedFix: safeFix ? `Suggested fix (figures checked): ${safeFix}` : "Align the figure or wording with the source quote above.",
+          suggestedFix: safeFix ? `Suggested fix (figures checked): ${safeFix}` : "Align the figure or wording with the source quote above (ambiguous or multi-figure claims are not auto-replaced).",
           autoFixable: Boolean(safeFix),
           fieldPath: c.target,
         });
@@ -463,7 +620,7 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
       }
     }
   } else {
-    uninspectedNotice.push("No source excerpt provided; numerical/quote contradiction check against v1 engine was skipped.");
+    uninspectedNotice.push("No source excerpt provided; numerical/quote contradiction check was skipped.");
   }
 
   const safeFrom = redactSensitiveText(stripHeaderCrlf(input.senderEmail)).redacted;

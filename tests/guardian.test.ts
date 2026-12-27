@@ -2415,3 +2415,321 @@ test("audit R7-judge-flow: 3-risk DEMO_EMAIL_PRESET auto-fixes to genuine CLEAR 
   assert.equal(res.ok, false, "Token missing d must be rejected when route requires gateDecision match");
   if (!res.ok) assert.equal(res.code, "ERR_APPROVAL_TAMPERED");
 });
+
+test("audit R8-S1: single server verdict blocks false Ready-to-send (repro A-D, 1-A/1-B/1-E/1-F, AI override spoof, casual email CLEAR)", async () => {
+  const { evaluateEmailWithVerification } = await import("../lib/guardian/emailServerCheck.ts");
+  const commonSource = "Revenue grew 14% to $42.6 million in 2025. Subscription revenue made up 31% of the total. Headcount fell 6% to 420.";
+  const synthKey = ["sk", "demo", "notreal00112233445566"].join("-");
+
+  // Repro A (Bedrock OFF): unmet goal vs met goal must NOT return CLEAR
+  const reproA = await evaluateEmailWithVerification(
+    {
+      senderEmail: "alex@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "maria@partner.example",
+      subject: "Update",
+      body: "The trial met its goal and customers were happy with it.",
+      attachments: "",
+      sourceFacts: "The trial did not meet its goal. Most customers were unhappy with it.",
+      spendApproved: false,
+    },
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" },
+  );
+  assert.notEqual(reproA.gateDecision, "CLEAR", "Repro A must NEVER return CLEAR");
+  assert.ok((reproA.factCheck?.totalClaims ?? 0) >= 1, "Repro A must inspect substantive sentence");
+
+  // Repro B (Mocked AI returns contradicted, judgesAgree: false): server MUST return HOLD
+  const reproB = await evaluateEmailWithVerification(
+    {
+      senderEmail: "alex@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "maria@partner.example",
+      subject: "Update",
+      body: "The trial met its goal and customers were happy with it.",
+      attachments: "",
+      sourceFacts: "The trial did not meet its goal. Most customers were unhappy with it.",
+      spendApproved: false,
+    },
+    {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      verifier: async () => ({
+        verdict: "contradicted",
+        quote: "The trial did not meet its goal.",
+        quoteFound: true,
+        counterQuote: "",
+        fix: "",
+        explanation: "Mocked AI detected opposite meaning.",
+        checks: { quoteLock: true, figures: null, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree: false },
+        mode: "ai",
+      }),
+    },
+  );
+  assert.equal(reproB.gateDecision, "HOLD", "Repro B: AI contradicted MUST return HOLD");
+  assert.ok(reproB.factCheck!.claims.every((c) => c.status !== "supported"), "Repro B: contradicted claim must never be supported");
+
+  // Repro B2 (Mocked AI disagrees with rules without contradicting -> REVIEW)
+  const reproB2 = await evaluateEmailWithVerification(
+    {
+      senderEmail: "alex@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "maria@partner.example",
+      subject: "Update",
+      body: "Revenue grew 14% to $42.6 million in 2025.",
+      attachments: "",
+      sourceFacts: commonSource,
+      spendApproved: false,
+    },
+    {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      verifier: async () => ({
+        verdict: "not_found",
+        quote: "",
+        quoteFound: false,
+        counterQuote: "",
+        fix: "",
+        explanation: "Mocked AI disagrees with rules.",
+        checks: { quoteLock: null, figures: true, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree: false },
+        mode: "ai",
+      }),
+    },
+  );
+  assert.equal(reproB2.gateDecision, "REVIEW", "Repro B2: AI↔rules disagreement MUST return REVIEW");
+  assert.ok((reproB2.factCheck?.disagreementCount ?? 0) >= 1);
+
+  // Repro C (No source pasted with figure claim -> REVIEW)
+  const reproC = await evaluateEmailWithVerification(
+    {
+      senderEmail: "alex@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "maria@partner.example",
+      subject: "Growth",
+      body: "Revenue grew 18% last year.",
+      attachments: "",
+      sourceFacts: "",
+      spendApproved: false,
+    },
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" },
+  );
+  assert.equal(reproC.gateDecision, "REVIEW", "Repro C: unchecked figure claim without source MUST return REVIEW");
+  assert.ok((reproC.factCheck?.unverifiedCount ?? 0) >= 1);
+
+  // Repro D (>12 claims OR verifier throw -> REVIEW, never silent CLEAR)
+  const manyClaims = Array.from({ length: 14 }, (_, i) => `Metric item ${i + 1} grew 14% in 2025.`).join("\n");
+  const reproDMany = await evaluateEmailWithVerification(
+    {
+      senderEmail: "alex@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "maria@partner.example",
+      subject: "Many",
+      body: manyClaims,
+      attachments: "",
+      sourceFacts: commonSource,
+      spendApproved: false,
+    },
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" },
+  );
+  assert.notEqual(reproDMany.gateDecision, "CLEAR", "Repro D (>12 claims): partial coverage must NOT return CLEAR");
+  assert.ok((reproDMany.factCheck?.skippedCount ?? 0) >= 2);
+
+  const reproDThrow = await evaluateEmailWithVerification(
+    {
+      senderEmail: "alex@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "maria@partner.example",
+      subject: "Err",
+      body: "Revenue grew 14% to $42.6 million in 2025.",
+      attachments: "",
+      sourceFacts: commonSource,
+      spendApproved: false,
+    },
+    {
+      nowIso: "2026-12-27T00:00:00Z",
+      allowance: "ok",
+      verifier: async () => {
+        throw new Error("Simulated verifier outage");
+      },
+    },
+  );
+  assert.equal(reproDThrow.gateDecision, "REVIEW", "Repro D (verifier error): MUST return REVIEW");
+  assert.ok((reproDThrow.factCheck?.failedCount ?? 0) >= 1);
+
+  // Casual email (no claims, no risks) -> CLEAR
+  const casual = await evaluateEmailWithVerification(
+    {
+      senderEmail: "alex@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "maria@northwind.example",
+      subject: "Lunch",
+      body: "Hi Maria,\n\nSee you Thursday at noon for lunch.\n\nBest,\nAlex",
+      attachments: "",
+      sourceFacts: "",
+      spendApproved: false,
+    },
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" },
+  );
+  assert.equal(casual.gateDecision, "CLEAR", "Casual email without factual claims must return CLEAR");
+
+  // 1-A: Wrong metric (Profit vs Revenue) must NEVER substitute 14%
+  const input1A = {
+    senderEmail: "alex@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "alex@northwind.example",
+    subject: "Update",
+    body: "Profit grew 22% in 2025.",
+    attachments: "",
+    sourceFacts: commonSource,
+    spendApproved: false,
+  };
+  const fixed1A = autoFixEmailInput(input1A);
+  assert.ok(!fixed1A.next.body.includes("Profit grew 14%"), "1-A: must NOT replace Profit 22% with Revenue 14%");
+  const check1A = await evaluateEmailWithVerification(fixed1A.next, { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.notEqual(check1A.gateDecision, "CLEAR", "1-A: unmatched Profit claim must NOT return CLEAR");
+
+  // 1-B: Multi-figure sentence must NOT paste 14% into both slots
+  const input1B = {
+    senderEmail: "alex@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "alex@northwind.example",
+    subject: "Update",
+    body: "Revenue grew 18% and subscription revenue was 35% of the total.",
+    attachments: "",
+    sourceFacts: commonSource,
+    spendApproved: false,
+  };
+  const fixed1B = autoFixEmailInput(input1B);
+  const pctCount14 = (fixed1B.next.body.match(/14%/g) ?? []).length;
+  assert.ok(pctCount14 <= 1, `1-B: must NOT paste 14% into both slots, got: ${fixed1B.next.body}`);
+
+  // 1-E: Clean key-line removal in DEMO_EMAIL_PRESET + remaining [REDACTED_ forces REVIEW
+  const fixedDemo = autoFixEmailInput(DEMO_EMAIL_PRESET);
+  assert.ok(!fixedDemo.next.body.includes("[REDACTED_"), `1-E: DEMO_EMAIL_PRESET after Fix must have ZERO [REDACTED_, got:\n${fixedDemo.next.body}`);
+  assert.ok(!fixedDemo.next.body.includes(synthKey), "1-E: raw key must be gone");
+  assert.equal(fixedDemo.next.attachments, "q4-summary.pdf", "1-E: .env.production must be removed");
+  const demoAfter = await evaluateEmailWithVerification(fixedDemo.next, { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.equal(demoAfter.gateDecision, "CLEAR", "1-E: fixed DEMO_EMAIL_PRESET must return CLEAR");
+
+  const leftoverRedacted = await evaluateEmailWithVerification(
+    {
+      senderEmail: "alex@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "alex@northwind.example",
+      subject: "Notes",
+      body: "Please keep [REDACTED_SECRET_OPENAI_STYLE_KEY] out of your notes.",
+      attachments: "",
+      sourceFacts: "",
+      spendApproved: false,
+    },
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" },
+  );
+  assert.equal(leftoverRedacted.gateDecision, "REVIEW", "1-E: leftover [REDACTED_ must return REVIEW");
+
+  // 1-F: Removed risky attachment still mentioned in body must return REVIEW
+  const input1F = {
+    senderEmail: "alex@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "alex@northwind.example",
+    subject: "Files",
+    body: "Please open the attached .env.production file first.",
+    attachments: ".env.production",
+    sourceFacts: "",
+    spendApproved: false,
+  };
+  const fixed1F = autoFixEmailInput(input1F);
+  assert.equal(fixed1F.next.attachments, "");
+  const check1F = await evaluateEmailWithVerification(fixed1F.next, { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.equal(check1F.gateDecision, "REVIEW", "1-F: body mentioning removed .env.production must return REVIEW");
+  assert.ok(check1F.findings.some((f) => f.ruleId === "EMAIL_BODY_MENTIONS_REMOVED_ATTACHMENT"));
+});
+
+test("audit R8-S2: Ed25519 proof link signing & verification (valid, tamper, forgery, wrong key, malformed, whitespace, ZWC, zero secrets, prod fail-closed)", async () => {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const {
+    computeProofTextHash,
+    encodeProofFragment,
+    parseProofFragment,
+  } = await import("../lib/guardian/proof.ts");
+  const { signProofWithKey, verifyProofNode, ProofKeyUnconfiguredError, getProofPublicKeys } = await import("../lib/guardian/proofServer.ts");
+
+  const pair1 = generateKeyPairSync("ed25519");
+  const pair2 = generateKeyPairSync("ed25519");
+  const pub1 = pair1.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const pub2 = pair2.publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const trusted = { "bys-test-1": pub1 };
+
+  const subject = "Q4 Revenue Update";
+  const body = "Hi team,\n\nAccording to our annual report, revenue grew 14% to $42.6 million in 2025.\n\nBest,\nAlex";
+  const salt = "00112233445566778899aabbccddeeff";
+  const payload = {
+    v: 1 as const,
+    kid: "bys-test-1",
+    checkedAt: "2026-12-27T06:00:00Z",
+    decision: "CLEAR" as const,
+    foundCount: 3,
+    fixedCount: 3,
+    claimsChecked: 1,
+    humanChecked: 0,
+    mode: "rules" as const,
+    salt,
+    textHash: computeProofTextHash(salt, subject, body),
+  };
+
+  const { fragment, sigB64Url } = signProofWithKey(payload, pair1.privateKey);
+  assert.ok(!fragment.includes("revenue"), "Proof URL fragment must NEVER contain email body");
+  assert.ok(!fragment.includes("partner.example"), "Proof URL fragment must NEVER contain addresses");
+  assert.ok(!fragment.includes(".env"), "Proof URL fragment must NEVER contain attachment names");
+
+  // 1) Valid proof
+  const ok = verifyProofNode(fragment, subject, body, trusted);
+  assert.equal(ok.status, "unchanged");
+
+  // 2) CRLF / extra spaces / curly quotes -> still unchanged
+  const reformatted = "Hi team,\r\n\r\n  According  to our \u2018annual\u2019 report, revenue grew 14% to $42.6 million in 2025.\r\n\r\nBest,\r\nAlex  ";
+  const reformattedOk = verifyProofNode(fragment, subject, reformatted.replace(/\u2018annual\u2019/g, "annual"), trusted);
+  assert.equal(reformattedOk.status, "unchanged", "Whitespace/CRLF differences must stay unchanged");
+
+  // 3) One digit changed (14% -> 41%) -> changed
+  const changed = verifyProofNode(fragment, subject, body.replace("14%", "41%"), trusted);
+  assert.equal(changed.status, "changed");
+
+  // 4) Zero-width char inserted -> changed
+  const zwc = verifyProofNode(fragment, subject, body.replace("14%", "1\u200B4%"), trusted);
+  assert.equal(zwc.status, "changed", "Invisible zero-width char must flip hash to changed");
+
+  // 5) 1-byte payload tamper -> invalid
+  const parsed = parseProofFragment(fragment);
+  assert.ok(parsed);
+  const tamperedPayload = { ...parsed.payload, fixedCount: 99 };
+  const tamperedFrag = encodeProofFragment(tamperedPayload, sigB64Url);
+  assert.equal(verifyProofNode(tamperedFrag, subject, body, trusted).status, "invalid");
+
+  // 6) 1-byte signature tamper -> invalid
+  const flippedSig = `${sigB64Url[0] === "A" ? "B" : "A"}${sigB64Url.slice(1)}`;
+  const badSigFrag = encodeProofFragment(payload, flippedSig);
+  assert.equal(verifyProofNode(badSigFrag, subject, body, trusted).status, "invalid");
+
+  // 7) Wrong key/kid -> invalid
+  assert.equal(verifyProofNode(fragment, subject, body, { "bys-test-1": pub2 }).status, "invalid");
+  assert.equal(verifyProofNode(fragment, subject, body, { "other-kid": pub1 }).status, "invalid");
+
+  // 8) Malformed / oversize fragment -> invalid
+  assert.equal(verifyProofNode("not-valid-base64!!!", subject, body, trusted).status, "invalid");
+  assert.equal(verifyProofNode("a".repeat(5000), subject, body, trusted).status, "invalid");
+
+  // 9) Production without GUARDIAN_PROOF_PRIVATE_KEY fails closed (no silent ephemeral key)
+  const prevEnv = process.env.NODE_ENV;
+  const prevKey = process.env.GUARDIAN_PROOF_PRIVATE_KEY;
+  (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+  delete process.env.GUARDIAN_PROOF_PRIVATE_KEY;
+  try {
+    const status = getProofPublicKeys();
+    assert.equal(status.enabled, false, "Production without signing key must disable proof cleanly");
+    assert.throws(() => signProofWithKey(payload), ProofKeyUnconfiguredError);
+  } finally {
+    if (prevEnv === undefined) delete (process.env as Record<string, string | undefined>).NODE_ENV;
+    else (process.env as Record<string, string | undefined>).NODE_ENV = prevEnv;
+    if (prevKey === undefined) delete process.env.GUARDIAN_PROOF_PRIVATE_KEY;
+    else process.env.GUARDIAN_PROOF_PRIVATE_KEY = prevKey;
+  }
+});

@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import {
-  evaluateEmailGate,
   evaluateShareGate,
   evaluateSubmissionGate,
 } from "@/lib/guardian/index.ts";
+import { evaluateEmailWithVerification } from "@/lib/guardian/emailServerCheck.ts";
 import { issueServerCheckToken, ServerSecretUnconfiguredError } from "@/lib/guardian/serverToken.ts";
 import { allowGuardian, clientIp } from "@/lib/rate-limit.ts";
 
@@ -130,7 +130,7 @@ export async function POST(req: NextRequest) {
     const serverNowIso = new Date().toISOString();
     const report =
       workflow === "email"
-        ? evaluateEmailGate(payload, serverNowIso)
+        ? await evaluateEmailWithVerification(payload, { nowIso: serverNowIso, viewerIp: ip })
         : workflow === "share"
           ? evaluateShareGate(payload, serverNowIso)
           : evaluateSubmissionGate(payload, serverNowIso);

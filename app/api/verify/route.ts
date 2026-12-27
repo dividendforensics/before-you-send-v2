@@ -1,6 +1,9 @@
 import { allowAi, clientIp } from "@/lib/rate-limit";
+import { redactSensitiveText } from "@/lib/guardian/secrets";
 import { LIMITS, type BedrockCalls } from "@/lib/types";
 import { verifyClaim } from "@/lib/verify";
+
+const MAX_BODY_BYTES = 128 * 1024;
 
 /** One log line per request for cost measuring: counts and timing only, never the claim, source or address. */
 function logCalls(mode: string, calls: BedrockCalls, limited: string, started: number) {
@@ -12,11 +15,24 @@ export async function POST(req: Request) {
   let claim = "";
   let context = "";
   let excerpt = "";
+  const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+  if (ct.split(";")[0].trim() !== "application/json") {
+    return Response.json({ error: "Content-Type must be application/json." }, { status: 415, headers: { "Cache-Control": "no-store" } });
+  }
+  const declaredLen = Number(req.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
+    return Response.json({ error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { status: 413, headers: { "Cache-Control": "no-store" } });
+  }
   try {
-    const body = await req.json();
-    claim = String(body?.claim ?? "").slice(0, 1000);
-    context = String(body?.context ?? "").slice(0, 200);
-    excerpt = String(body?.excerpt ?? "").slice(0, LIMITS.excerptChars);
+    const rawText = await req.text();
+    if (Buffer.byteLength(rawText, "utf8") > MAX_BODY_BYTES) {
+      return Response.json({ error: `Request body exceeds ${MAX_BODY_BYTES} bytes.` }, { status: 413, headers: { "Cache-Control": "no-store" } });
+    }
+    const body = JSON.parse(rawText);
+    // Server-side redaction ensures direct callers cannot forward raw secrets to Bedrock.
+    claim = redactSensitiveText(String(body?.claim ?? "").slice(0, 1000)).redacted;
+    context = redactSensitiveText(String(body?.context ?? "").slice(0, 200)).redacted;
+    excerpt = redactSensitiveText(String(body?.excerpt ?? "").slice(0, LIMITS.excerptChars)).redacted;
   } catch {
     return Response.json({ error: "Send JSON with `claim` and `excerpt`." }, { status: 400, headers: { "Cache-Control": "no-store" } });
   }
