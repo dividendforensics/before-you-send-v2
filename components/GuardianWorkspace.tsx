@@ -234,6 +234,15 @@ function formatCleanOutgoingEmail(email: EmailGateInput): string {
     .trim();
 }
 
+function maskFriendlyText(raw: string): string {
+  return redactSensitiveText(raw)
+    .redacted
+    .replace(/\[REDACTED_SECRET_OPENAI_STYLE_KEY\]/g, "sk-•••• (masked)")
+    .replace(/\[REDACTED_SECRET_GITHUB_TOKEN\]/g, "ghp-•••• (masked)")
+    .replace(/\[REDACTED_SECRET_AWS_ACCESS_KEY\]/g, "AKIA•••• (masked)")
+    .replace(/\[REDACTED_SECRET_[A-Z0-9_]+\]/g, "•••• (key masked)");
+}
+
 export default function GuardianWorkspace() {
   const [tab, setTab] = useState<TabId>("email");
   const [email, setEmail] = useState<EmailGateInput>(EMPTY_EMAIL);
@@ -856,6 +865,10 @@ export default function GuardianWorkspace() {
   const isEmailResult = tab === "email" && Boolean(reports.email);
   const emailReport = reports.email;
   const emailFactCheck = emailReport?.factCheck;
+  const notCheckedList = useMemo(
+    () => (email.sourceFacts.trim().length >= 20 ? emailFactCheck?.notChecked ?? [] : []),
+    [email.sourceFacts, emailFactCheck],
+  );
   const emailWarnFindings = emailReport ? emailReport.findings.filter((f) => f.severity === "warn") : [];
   const allEmailWarnsHumanChecked = emailWarnFindings.every((f) => humanCheckedIds.includes(f.id));
 
@@ -885,14 +898,7 @@ export default function GuardianWorkspace() {
   }, [email.sourceFacts, emailReport, emailFactCheck]);
 
   // Friendly visual mask for secret tokens in preview ONLY (raw secrets never enter preview, DOM, receipt, or storage).
-  const safePreviewBody = useMemo(() => {
-    return redactSensitiveText(email.body)
-      .redacted
-      .replace(/\[REDACTED_SECRET_OPENAI_STYLE_KEY\]/g, "sk-•••• (masked)")
-      .replace(/\[REDACTED_SECRET_GITHUB_TOKEN\]/g, "ghp-•••• (masked)")
-      .replace(/\[REDACTED_SECRET_AWS_ACCESS_KEY\]/g, "AKIA•••• (masked)")
-      .replace(/\[REDACTED_SECRET_[A-Z0-9_]+\]/g, "•••• (key masked)");
-  }, [email.body]);
+  const safePreviewBody = useMemo(() => maskFriendlyText(email.body), [email.body]);
   const draftSpans: Span[] = useMemo(() => {
     if (!safePreviewBody.trim()) return [];
     const spans: Span[] = [];
@@ -919,8 +925,14 @@ export default function GuardianWorkspace() {
         spans.push({ start: m.index, end: m.index + m[0].length, tone: "against" });
       }
     }
+    // R13: mark skipped body sentences with gray dashed underline (never <mark>, preserving existing selectors).
+    for (const item of notCheckedList) {
+      if (item.kind !== "body") continue;
+      const sp = findSpan(safePreviewBody, maskFriendlyText(item.text));
+      if (sp) spans.push({ ...sp, tone: "unchecked" });
+    }
     return spans;
-  }, [safePreviewBody, emailReport, emailFactCheck]);
+  }, [safePreviewBody, emailReport, emailFactCheck, notCheckedList]);
 
   const emailAttachmentsList = parseAttachments(email.attachments);
   const emailHasRiskyAttachment = Boolean(emailReport?.findings.some((f) => f.ruleId === "EMAIL_RISKY_ATTACHMENT"));
@@ -1175,7 +1187,9 @@ export default function GuardianWorkspace() {
                   {emailReport.gateDecision === "CLEAR" && !inputMutatedSinceCheck
                     ? appliedAutoFix.email && lastFixedCount > 0
                       ? "2. Fixed"
-                      : "2. Nothing to fix"
+                      : notCheckedList.length > 0
+                        ? "2. No issues in checked statements"
+                        : "2. Nothing to fix"
                     : emailReport.gateDecision === "REVIEW"
                       ? "2. Check items"
                       : `2. Fix ${emailReport.findings.length} risk${emailReport.findings.length === 1 ? "" : "s"}`}
@@ -1251,7 +1265,9 @@ export default function GuardianWorkspace() {
                 >
                   {emailFactCheck.checkedClaims === 0
                     ? "Nothing here was checked against your source"
-                    : `Checked ${emailFactCheck.checkedClaims} of ${emailFactCheck.totalClaims} statement${emailFactCheck.totalClaims === 1 ? "" : "s"} against your source`}
+                    : notCheckedList.length > 0
+                      ? `Checked ${emailFactCheck.checkedClaims} of ${emailFactCheck.totalClaims + notCheckedList.length}. ${notCheckedList.length} not checked against your source.`
+                      : `Checked ${emailFactCheck.checkedClaims} of ${emailFactCheck.totalClaims} statement${emailFactCheck.totalClaims === 1 ? "" : "s"} against your source`}
                   {emailFactCheck.skippedCount > 0 ? ` (${emailFactCheck.skippedCount} skipped)` : ""}
                   {emailFactCheck.failedCount > 0 ? ` (${emailFactCheck.failedCount} failed)` : ""}
                   {emailFactCheck.cachedFromToken ? " · reused recent check" : ""}
@@ -1287,7 +1303,11 @@ export default function GuardianWorkspace() {
                 <div className="draft-body-preview" data-testid="draft-highlight">
                   {draftSpans.length > 0
                     ? pieces(safePreviewBody, draftSpans).map((p, i) =>
-                        p.tone ? (
+                        p.tone === "unchecked" ? (
+                          <span key={i} className="m-unchecked" data-testid="unchecked-sentence">
+                            {p.text}
+                          </span>
+                        ) : p.tone ? (
                           <mark key={i} className={`m-${p.tone}`}>
                             {p.text}
                           </mark>
@@ -1335,12 +1355,24 @@ export default function GuardianWorkspace() {
                 /* STATE 1: CLEAR (Genuine server CLEAR only!) */
                 <div className="ready-card" data-testid="ready-to-send">
                   <span className="ready-badge">&#10003; Ready for your review</span>
-                  <h3>No issues detected within checked scope</h3>
+                  <h3>{notCheckedList.length > 0 ? "No issues in checked statements" : "No issues detected within checked scope"}</h3>
                   <p>
                     {appliedAutoFix.email && lastFixedCount > 0
                       ? `Fixed ${lastFixedCount} issue${lastFixedCount === 1 ? "" : "s"} and re-checked on the server. Checks only pasted text and filenames; does not send email or guarantee truth.`
                       : "Server check found no blocking risks or warnings in the pasted text and filenames. Does not send email or guarantee truth."}
                   </p>
+                  {notCheckedList.length > 0 && (
+                    <div className="not-checked-box" data-testid="not-checked-list">
+                      <p className="not-checked-title">Not checked: please read these yourself</p>
+                      <ul className="not-checked-items">
+                        {notCheckedList.map((item, idx) => (
+                          <li key={`${item.kind}-${idx}`}>
+                            {item.kind === "subject" ? `Subject: ${maskFriendlyText(item.text)}` : maskFriendlyText(item.text)}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                   <div className="row gap wrap">
                     <button
                       type="button"

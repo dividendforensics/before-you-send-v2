@@ -3397,3 +3397,83 @@ test("R12: every statement is checked beside a correct one, and Bedrock-confirme
     assert.equal(bad.gateDecision, "HOLD", `confirmed contradiction must still HOLD: "${body}"`);
   }
 });
+
+test("R13: notChecked surfaces skipped body sentences and unchecked subject without changing verdicts", async () => {
+  const { evaluateEmailWithVerification } = await import("../lib/guardian/emailServerCheck.ts");
+  const fakeSupported = async () => ({
+    verdict: "supported" as const,
+    quote: "Revenue grew 14% to $42.6 million in 2025.",
+    quoteFound: true,
+    counterQuote: "",
+    fix: "",
+    explanation: "mock",
+    checks: { quoteLock: true, figures: null, grounding: null, groundingThreshold: null, groundingFailed: false, judgesAgree: true, auditPassed: true },
+    mode: "ai" as const,
+    calls: { judge: 1, audit: 1, fixRecheck: 0, guardrail: 0 },
+  });
+  const base = {
+    senderEmail: "alex@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    attachments: "",
+    spendApproved: true,
+  };
+
+  // 1) Exact R13 repro email: 1 checked + 3 not checked (subject + 2 skipped body sentences); verdict stays CLEAR.
+  const repro = await evaluateEmailWithVerification(
+    {
+      ...base,
+      subject: "Launch is on Tuesday",
+      body: "Hi team,\n\nRevenue grew 14% to $42.6 million in 2025. Please send the signed forms to Maria. Looking forward to the launch on Tuesday.\n\nBest,\nAlex",
+      sourceFacts: "Revenue grew 14% to $42.6 million in 2025. Signed forms go to Daniel. The launch is on Thursday.",
+    },
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "ok", verifier: fakeSupported },
+  );
+  assert.equal(repro.gateDecision, "CLEAR", "R13 must not change verdict");
+  assert.equal(repro.factCheck?.checkedClaims, 1);
+  assert.equal(repro.factCheck?.totalClaims, 1);
+  assert.deepEqual(repro.factCheck?.notChecked, [
+    { kind: "subject", text: "Launch is on Tuesday" },
+    { kind: "body", text: "Please send the signed forms to Maria." },
+    { kind: "body", text: "Looking forward to the launch on Tuesday." },
+  ]);
+
+  // 2) Subject flagged by deterministic numeric contradiction is excluded from notChecked.
+  const flaggedSubj = await evaluateEmailWithVerification(
+    {
+      ...base,
+      subject: "Revenue grew 18% in 2025",
+      body: "Revenue grew 14% to $42.6 million in 2025.",
+      sourceFacts: "Revenue grew 14% to $42.6 million in 2025.",
+    },
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "ok", verifier: fakeSupported },
+  );
+  assert.equal(flaggedSubj.gateDecision, "HOLD");
+  assert.equal((flaggedSubj.factCheck?.notChecked ?? []).length, 0);
+
+  // 3) No source excerpt -> notChecked omitted/empty.
+  const noSrc = await evaluateEmailWithVerification(
+    {
+      ...base,
+      subject: "Launch is on Tuesday",
+      body: "Hi team,\n\nSee you Thursday for lunch.\n\nBest,\nAlex",
+      sourceFacts: "",
+    },
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" },
+  );
+  assert.equal((noSrc.factCheck?.notChecked ?? []).length, 0);
+
+  // 4) Secret inside subject or skipped sentence is redacted in notChecked (zero raw sk- leak).
+  const fakeKey = ["sk", "demo", "notreal00112233445566"].join("-");
+  const secretCase = await evaluateEmailWithVerification(
+    {
+      ...base,
+      subject: `Key ${fakeKey}`,
+      body: `Revenue grew 14% to $42.6 million in 2025. Please share ${fakeKey} later?`,
+      sourceFacts: "Revenue grew 14% to $42.6 million in 2025.",
+    },
+    { nowIso: "2026-12-27T00:00:00Z", allowance: "ok", verifier: fakeSupported },
+  );
+  const ncSerialized = JSON.stringify(secretCase.factCheck?.notChecked ?? []);
+  assert.ok(!ncSerialized.includes(fakeKey), `Raw key leaked in notChecked: ${ncSerialized}`);
+});

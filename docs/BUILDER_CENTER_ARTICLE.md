@@ -37,7 +37,7 @@ Catching wrong emails comes first: when the app is unsure about a paraphrase or 
 
 | Evaluation / Gate | Measured Result | Transparency Note |
 | --- | --- | --- |
-| Automated unit, PoC & fuzz tests (`scripts/verify_v2.mjs`) | **74/74 pass**, 0 fail, 0 skip | Hygiene scan: 0 secrets, 0 personal emails, 0 local paths, 0 hype |
+| Automated unit, PoC & fuzz tests (`scripts/verify_v2.mjs`) | **75/75 pass**, 0 fail, 0 skip | Hygiene scan: 0 secrets, 0 personal emails, 0 local paths, 0 hype |
 | Frozen 100-case eval (seen during dev, real server path, Bedrock OFF) | `TP=47 TN=49 FP=1 FN=3` (`FPR 2.0%`, `FNR 6.0%`; **`HOLD=48 REVIEW=22 CLEAR=30`**) | Identical before and after R12; all 3 FNs returned `REVIEW` (0 risky `CLEAR`); 19 benign `REVIEW` listed in `eval/GUARDIAN_EVAL_RESULTS.md` |
 | R8 independent 20-case holdout (now seen) | `exact=9/20`, `caughtNotClear=17/17`, `autoFixSafe=20/20` | Prior unseen set; no risky unseen email returned `CLEAR` |
 | R9 independent 30-case unseen holdout (20 wrong + 10 right, un-tuned) | Wrong 20: `HOLD=1 / REVIEW=15 / CLEAR=4` · Right 10: `CLEAR=5 / REVIEW=4 / HOLD=1` | Disclosed verbatim without tuning; non-numeric cadence/policy rewrites (`r9_02/06/17`) & `$1,800 per seat` (`r9_10`) motivated Bedrock semantic review |
@@ -47,6 +47,7 @@ Catching wrong emails comes first: when the app is unsure about a paraphrase or 
 | Node 22 / Node 24 + Ubuntu Chromium CI | `verify-and-build (22)` + `verify-and-build (24)` + `browser-qa` **pass** | Real browser checks for 3-click flow, v2 proof incognito/NBSP/tamper, `403`/`409`/`413`/`429`, mobile `390px` & `320px` |
 
 **Explicit scope boundaries:**
+- Requests, thanks, questions and the subject line are not fact-checked by Bedrock. The app lists them as "Not checked".
 - Numeric/fact comparison targets **English sentences**; Korean and other non-English drafts are routed to manual review (`REVIEW`).
 - Guards only drafts and payloads routed through this app (cannot block clicks inside Gmail or Drive web UI; attachment contents are never uploaded or scanned).
 - Single-instance memory stores `jti` replay tokens and rate limits (`per-instance` guarantee only; multi-instance strict single-use requires an approved shared store such as DynamoDB conditional write + TTL).

@@ -23,6 +23,7 @@ import type {
   Finding,
   GateDecision,
   GuardianReport,
+  NotCheckedItem,
 } from "./types.ts";
 
 const MAX_SERVER_CLAIMS = 12;
@@ -319,6 +320,8 @@ export async function evaluateEmailWithVerification(
 
   let extracted: { id: string; text: string; context: string }[] = [];
   let nonClaimCount = 0;
+  const notChecked: NotCheckedItem[] = [];
+  const seenNotChecked = new Set<string>();
 
   if (hasSource) {
     // R11 Problem 1: when a source is pasted, preserve body sentence order and NEVER drop <25-char or non-numeric statements!
@@ -329,6 +332,15 @@ export async function evaluateEmailWithVerification(
       if (!clean) continue;
       if (isSourceBackedNonClaim(clean, safeSource)) {
         nonClaimCount += 1;
+        // R13: surface non-greeting skipped sentences (redacted, deduped, capped at 20) without altering verdicts.
+        if (!isSourceBackedGreeting(clean) && clean.length >= 4 && !REDACTED_TOKEN_RE.test(clean) && notChecked.length < 20) {
+          const safeText = redactSensitiveText(clean).redacted;
+          const ncKey = normalize(safeText);
+          if (ncKey && !seenNotChecked.has(ncKey)) {
+            seenNotChecked.add(ncKey);
+            notChecked.push({ kind: "body", text: safeText });
+          }
+        }
         continue;
       }
       const key = normalize(clean);
@@ -865,6 +877,17 @@ export async function evaluateEmailWithVerification(
   const uncheckedCount = unverifiedCount + failedCount + skippedCount;
   const checkedClaims = Math.max(0, Math.min(extracted.length, hasSource ? MAX_SERVER_CLAIMS : 0) - failedCount);
 
+  // R13: prepend subject line to notChecked when source is present and rules did not flag the subject.
+  if (hasSource) {
+    const safeSubject = redactSensitiveText(payload.subject ?? "").redacted.replace(/[\r\n]+/g, " ").trim();
+    const subjectFlaggedByRules = findings.some(
+      (f) => f.ruleId === "EMAIL_SOURCE_FACT_CONTRADICTION" && f.fieldPath === "subject",
+    );
+    if (safeSubject && !subjectFlaggedByRules) {
+      notChecked.unshift({ kind: "subject", text: safeSubject });
+    }
+  }
+
   const factCheck: EmailFactCheckSummary = {
     mode,
     totalClaims: extracted.length,
@@ -881,6 +904,7 @@ export async function evaluateEmailWithVerification(
     uncheckedCount,
     timedOutCount,
     bedrockCalls,
+    ...(notChecked.length > 0 ? { notChecked } : {}),
     claims: claimItems,
   };
 

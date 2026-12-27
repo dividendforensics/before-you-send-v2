@@ -194,6 +194,11 @@ fieldset.sourcetype p { width: 100%; margin: 2px 0 0; }
 .checks .ck-pass { background: #dcfce7; color: var(--ok); } .checks .ck-fail { background: #fee2e2; color: var(--bad); }
 mark.m-for { background: #bbf7d0; color: #14532d; border-radius: 4px; padding: 1px 4px; font-weight: 600; }
 mark.m-against { background: #fecaca; color: #991b1b; border-radius: 4px; padding: 1px 4px; font-weight: 600; }
+.m-unchecked { text-decoration: underline dashed #94a3b8; text-decoration-thickness: 1.5px; text-underline-offset: 3px; color: #475569; }
+.not-checked-box { background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 10px 12px; margin: 0 0 12px; }
+.not-checked-title { font-size: 13px; font-weight: 700; color: #334155; margin: 0 0 4px !important; }
+.not-checked-items { margin: 0; padding-left: 18px; font-size: 13px; color: #475569; line-height: 1.45; }
+.not-checked-items li { margin: 2px 0; overflow-wrap: anywhere; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; } .dot.against { background: #f87171; }
 .fixbox { margin-top: 10px; background: #fff; border: 1px solid #fca5a5; border-radius: 10px; padding: 10px 12px; }
 .fixbox p { margin: 0 0 8px; }
@@ -274,6 +279,8 @@ select { min-height: 46px; }
   .ready-card { padding: 10px 12px; margin-top: 2px; }
   .ready-card h3 { font-size: 15.5px; margin-bottom: 3px; }
   .ready-card p { font-size: 12.5px; margin-bottom: 6px; line-height: 1.35; }
+  .not-checked-box { padding: 7px 10px; margin: 0 0 8px; }
+  .not-checked-title, .not-checked-items { font-size: 12px; line-height: 1.35; }
   .ready-cta { min-height: 44px; padding: 9px 16px; font-size: 14.5px; }
   .meta-row-3, .two-col, .three-col, .also-grid, .side-by-side { grid-template-columns: 1fr; }
   .hero-a { padding: 14px 0 10px; text-align: left; }

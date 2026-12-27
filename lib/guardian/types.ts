@@ -36,6 +36,11 @@ export interface EmailClaimCheckItem {
   };
 }
 
+export interface NotCheckedItem {
+  kind: "subject" | "body";
+  text: string;
+}
+
 export interface EmailFactCheckSummary {
   mode: "rules" | "rules+bedrock" | "partial";
   totalClaims: number;
@@ -53,6 +58,7 @@ export interface EmailFactCheckSummary {
   timedOutCount?: number;
   bedrockCalls?: number;
   cachedFromToken?: boolean;
+  notChecked?: NotCheckedItem[];
   claims: EmailClaimCheckItem[];
 }
 

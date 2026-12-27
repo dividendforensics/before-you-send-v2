@@ -2,7 +2,7 @@
 export interface Span {
   start: number;
   end: number;
-  tone: "for" | "against";
+  tone: "for" | "against" | "unchecked";
 }
 
 export function findSpan(text: string, quote: string): { start: number; end: number } | null {
