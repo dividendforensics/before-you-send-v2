@@ -234,11 +234,11 @@ export function verifyServerCheckToken(
     };
   }
 
-  if (expectedGateDecision !== undefined && parsed.d !== undefined && parsed.d !== expectedGateDecision) {
+  if (expectedGateDecision !== undefined && parsed.d !== expectedGateDecision) {
     return {
       ok: false,
       code: "ERR_APPROVAL_TAMPERED",
-      message: `Server checkToken gateDecision (${parsed.d}) does not match fresh gateDecision (${expectedGateDecision}). Re-run the safety check.`,
+      message: `Server checkToken gateDecision (${parsed.d ?? "missing"}) does not match fresh gateDecision (${expectedGateDecision}). Re-run the safety check.`,
     };
   }
 

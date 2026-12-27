@@ -2,9 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
+  DEMO_EMAIL_PRESET,
   EMAIL_PRESET,
   SHARE_PRESET,
   SUBMISSION_PRESET,
+  autoFixEmailInput,
   createApproval,
   evaluateEmailGate,
   evaluateShareGate,
@@ -2378,4 +2380,38 @@ test("audit R7-dot: requiredHashtag secret re-masking, mandatory gateDecision ap
     if (prevLimit === undefined) delete process.env.GUARDIAN_RATE_LIMIT_PER_IP;
     else process.env.GUARDIAN_RATE_LIMIT_PER_IP = prevLimit;
   }
+});
+
+test("audit R7-judge-flow: 3-risk DEMO_EMAIL_PRESET auto-fixes to genuine CLEAR (removing .env.production) and serverToken rejects missing d when gateDecision is required", async () => {
+  const synthKey = ["sk", "demo", "notreal00112233445566"].join("-");
+  const before = evaluateEmailGate(DEMO_EMAIL_PRESET, "2026-12-27T00:00:00Z");
+  assert.equal(before.gateDecision, "HOLD");
+  assert.equal(before.findings.length, 3, "DEMO_EMAIL_PRESET must produce exactly 3 findings");
+  const ruleIds = new Set(before.findings.map((f) => f.ruleId));
+  assert.ok(ruleIds.has("EMAIL_SOURCE_FACT_CONTRADICTION"));
+  assert.ok(ruleIds.has("EMAIL_SECRET_OR_PII"));
+  assert.ok(ruleIds.has("EMAIL_RISKY_ATTACHMENT"));
+  assert.ok(before.findings.every((f) => f.severity === "block" && f.autoFixable));
+
+  const { next, changed } = autoFixEmailInput(DEMO_EMAIL_PRESET);
+  assert.equal(changed, true);
+  assert.equal(next.attachments, "q4-summary.pdf", "Fix it for me must remove .env.production from actual attachments field");
+  assert.ok(!next.body.includes("18%") && next.body.includes("14%"), "Fix it for me must replace 18% with 14%");
+  assert.ok(!next.body.includes(synthKey), "Fix it for me must redact synthetic API key");
+
+  const after = evaluateEmailGate(next, "2026-12-27T00:00:00Z");
+  assert.equal(after.gateDecision, "CLEAR", "Server re-evaluation after Fix it for me must genuinely return CLEAR");
+  assert.equal(after.findings.length, 0);
+  assert.ok(!after.redactedOrFixedPayload.includes(".env.production"));
+  assert.ok(!after.redactedOrFixedPayload.includes(synthKey));
+  assert.ok(after.redactedOrFixedPayload.includes("q4-summary.pdf"));
+  assert.ok(after.redactedOrFixedPayload.includes("14%"));
+
+  // Dot token hardening: token issued WITHOUT gateDecision (d omitted) MUST fail when expectedGateDecision is specified.
+  const { issueServerCheckToken, verifyServerCheckToken } = await import("../lib/guardian/serverToken.ts");
+  const nowMs = Date.parse("2026-12-27T00:00:00Z");
+  const tokNoDecision = issueServerCheckToken("email", after.inputSha256, nowMs, 60_000);
+  const res = verifyServerCheckToken(tokNoDecision, "email", after.inputSha256, nowMs, "CLEAR");
+  assert.equal(res.ok, false, "Token missing d must be rejected when route requires gateDecision match");
+  if (!res.ok) assert.equal(res.code, "ERR_APPROVAL_TAMPERED");
 });

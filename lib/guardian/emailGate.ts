@@ -105,7 +105,14 @@ export function autoFixEmailInput(input: EmailGateInput): { next: EmailGateInput
   let nextBody = stripOuidParams(redactSensitiveText(norm.body).redacted).cleaned;
   const nextSender = stripOuidParams(redactSensitiveText(stripHeaderCrlf(norm.senderEmail)).redacted).cleaned;
   const nextRecipients = stripOuidParams(redactSensitiveText(sanitizeRecipientsHeader(norm.recipients)).redacted).cleaned;
-  const nextAttachments = stripOuidParams(redactSensitiveText(norm.attachments).redacted).cleaned;
+  const nextAttachments = splitLines(norm.attachments)
+    .filter((f) => {
+      const normName = normalizeAttachmentName(f);
+      return !RISKY_ATTACHMENT_PATTERN.test(normName) && !RISKY_ATTACHMENT_PATTERN.test(stripZeroWidth(f).trim());
+    })
+    .map((f) => stripOuidParams(redactSensitiveText(f).redacted).cleaned)
+    .filter(Boolean)
+    .join("\n");
 
   // Apply factual contradiction fixes against redacted sourceFacts (never leak secret digits into explanation/fix).
   if (norm.sourceFacts.trim()) {
@@ -382,7 +389,7 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
       evidence: safeName,
       explanation: "This filename matches credentials, environment configs, private keys, or internal secret files.",
       suggestedFix: `Remove "${safeName}" from the outgoing draft and send a sanitized export if needed.`,
-      autoFixable: false,
+      autoFixable: true,
       fieldPath: "attachments",
     });
   });

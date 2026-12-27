@@ -5,6 +5,24 @@ import type { EmailGateInput, ShareGateInput, SubmissionGateInput } from "./type
 const SYNTHETIC_KEY = ["sk", "demo", "notreal00112233445566"].join("-");
 const SYNTHETIC_OUID = "ouid=000000000000000000000";
 
+export const DEMO_EMAIL_PRESET: EmailGateInput = {
+  senderEmail: "",
+  expectedOrgDomain: "",
+  recipients: "client@partner.example",
+  subject: "Q4 Revenue Update",
+  body: `Hi team,
+
+According to our annual report, revenue grew 18% to $42.6 million in 2025.
+Here is the temporary test key we used internally: ${SYNTHETIC_KEY}
+
+Best,
+Alex`,
+  attachments: "q4-summary.pdf\n.env.production",
+  sourceFacts: `Northwind Annual Report 2025 (sample)
+Financial highlights. Revenue grew 14% to $42.6 million in 2025. Subscription revenue made up 31% of the total.`,
+  spendApproved: false,
+};
+
 export const EMAIL_PRESET: EmailGateInput = {
   senderEmail: "alex.personal@example-mail.test",
   expectedOrgDomain: "northwind.example",

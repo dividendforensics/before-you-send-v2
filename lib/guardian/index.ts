@@ -26,4 +26,4 @@ export { evaluateShareGate, normalizeShareInput } from "./shareGate.ts";
 export { evaluateSubmissionGate, normalizeSubmissionInput } from "./submissionGate.ts";
 export { createApproval, verifyApproval, parseSavedGuardianState, emptyPersistedGuardianState } from "./approval.ts";
 export { executeWithGuard, evaluateFresh } from "./executeGate.ts";
-export { EMAIL_PRESET, SHARE_PRESET, SUBMISSION_PRESET } from "./presets.ts";
+export { DEMO_EMAIL_PRESET, EMAIL_PRESET, SHARE_PRESET, SUBMISSION_PRESET } from "./presets.ts";
