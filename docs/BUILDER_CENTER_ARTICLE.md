@@ -1,68 +1,68 @@
-# Building Before You Send 2.0 on AWS Amplify: A No-AI-Fee Pre-Action Safety Brake for Solo Builders
+# Building Before You Send 2.0 on AWS Amplify Gen 3: Stopping AI Send Accidents Before They Leave Your Draft
 
-*(Draft article for AWS Builder Center — 500+ words. Replace `<LIVE_URL>` and `<YOUTUBE_URL>` only after owner-approved deployment and upload.)*
+*(Draft article for AWS Builder Center — 500+ words. Replace `<LIVE_URL>` and `<YOUTUBE_URL>` only after owner-approved preview/production deployment and upload.)*
 
-## Problem & Build Journey
+## Ten Seconds Before an Expensive Mistake
 
-AI assistants write polished drafts whether the content is safe or not. While preparing hackathon submissions, reviewing Google Drive sharing audits, checking cloud billing rules, and sending work emails, the same concrete failure modes kept repeating: sending a draft from a personal domain, pasting credentials or `.env` files, leaving a folder or S3 bucket set to public access, or accidentally preparing a duplicate entry for a single-entry contest.
+An AI assistant drafts a polished Q4 client email in seconds. It looks ready to send — except **revenue growth says `18%` instead of `14%`**, a **temporary API key** is still pasted inside the body, and **`.env.production`** is listed as an attachment.
 
-Before You Send started as a Quote-Locked fact-checker (`v1.0-aws-baseline`, preserved intact) on AWS Amplify and Amazon Bedrock. Enterprise governance tools like Microsoft Purview and Amazon Bedrock AgentCore Policy focus on company-wide deployments. **Before You Send 2.0** takes the opposite angle: a **zero-login, deterministic pre-action safety brake (no per-check AI API fee; Amplify hosting separate)** for solo builders and everyday AI users, split into four tabs:
+One click sends all three to a partner inbox. **AI wrote it. Your name is on it.**
 
-1. **Pre-Send Email Gate** — sender domain checks, external recipient escalation, secret/PII detection and redaction, risky attachment blocking, unapproved spend warnings, and v1 Quote-Locked fact checks against a pasted source excerpt.
-2. **Share, Drive & Cloud ACL Gate** — Google Drive permission JSON checks (defaulting non-allowlisted `type=anyone` links to `REVIEW`, blocking sensitive filenames and folders), AWS S3/IAM/RDS/SG policy checks, `ouid=` cleanup, and billing cliff detection.
-3. **Submission, Unique-ID & Deadline Gate** — normalized competition unique-ID deduplication, pre-kickoff code rules, timezone-aware deadline checks, YouTube angle-bracket cleanup, hashtag boundary checks, video duration limits, and OSI license flags.
-4. **AI Answer Fact-Check (`v1` core preserved)** — claim splitting, exact Quote Lock, deterministic unit/scale checks, and optional Bedrock grounding.
+While enterprise platforms like Microsoft Purview and Amazon Bedrock AgentCore Policy target organization-wide deployments, solo builders, freelancers, and everyday AI users rarely have a lightweight safety brake right before hitting Send. **Before You Send 2.0** solves that gap on **AWS Amplify Gen 3** (Node.js 24 SSR) with **zero login** and **no per-check AI API fee** for its deterministic rules layer:
 
-Every Guardian approval is bound to the exact input SHA-256 and receipt SHA-256, and `POST /api/guardian/execute` re-evaluates the raw payload server-side with a short-lived (`15m` TTL), single-use (`jti`, per instance) HMAC `checkToken` read from `GUARDIAN_SERVER_SECRET` (failing closed with `HTTP 503` in production if unset or shorter than 32 characters). That detects post-check tampering and replay within one instance; it does **not** prove human browser clicks without user login/OAuth, user identity auth, or a legal digital signature.
+1. **Try the risky email** (Click 1): Instantly flags all three risks side by side against your pasted source quote — highlighting `18%` vs `14%`, showing a friendly masked key (`sk-••••`), and flagging `.env.production`.
+2. **Fix it for me** (Click 2): Safely swaps the unambiguous `18% → 14%` figure, strips the standalone key-sharing line cleanly (no leftover `[REDACTED_...]` text), removes `.env.production`, and re-runs the authoritative server check to reach **Ready for your review** (`No issues detected within checked scope`).
+3. **Approve & create proof link** (Click 3): Issues a stateless **Ed25519 (v2)** URL-fragment proof link (`/proof#v2...`). Open it in an incognito window: paste the email and it verifies **Unchanged since the check** locally in the recipient's browser (zero email text leaves their device). Flip `14% → 41%`, insert an invisible zero-width character, or alter one byte of the signature, and verification immediately switches to **Changed** or **Invalid**.
 
-## Challenges & "Aha" Moments
+Alongside the hero email workflow, three companion tabs reuse the same safety discipline: **Share & Cloud ACL Gate** (Google Drive JSON + AWS S3/IAM/SG + billing cliffs), **Submission & Deadline Gate** (normalized competition unique IDs, pre-kickoff commit rules, timezone-aware server clock), and **Claim-by-Claim Fact Check** (v1 Quote Lock core preserved).
 
-Three real bugs surfaced during review cycles and reshaped how we built the engine:
+## Why Rules First + Optional Amazon Bedrock Beats LLM-Only Wrappers
 
-1. **The Rate-Limiter Coupling Trap:** To guard optional Bedrock spend, the app already had `allowAi()` with a 30-per-IP and **300-total-across-everyone** cap per 10 minutes. Reusing it on the free rules-engine Guardian routes passed all 52 unit tests that existed in Round 2 cleanly — until an external AI reviewer simulated 400 requests from 250 distinct IP addresses. Requests failed after #262, locking out a brand-new visitor and draining Tab 4's Bedrock quota. We separated Guardian routes onto an isolated `allowGuardian()` limiter (`300/10m` per IP, **no global cap**, `Retry-After` on `HTTP 429`) and added a live 250-IP / 400-request check to Playwright QA.
-2. **The Default-Green Trap on Public Drive Files:** Originally, Drive items with `type=anyone, role=reader` only triggered warnings if their filename matched a hardcoded keyword list. That meant `plan.pdf`, `contract.pdf`, `passwords.txt`, and Korean payroll files quietly returned `CLEAR`. Flipping the rule to **default `REVIEW`** for any non-allowlisted public link — and adding word boundaries so `taxi.png` is not blocked by `tax` — fixed the blind spot immediately.
-3. **The Receipt Leakage Paradox:** Rendering raw matched secrets inside finding evidence quotes meant that approving a `HOLD` draft without auto-redacting accidentally copied the raw secret straight into the `1200×670` PNG receipt card and `localStorage`. Masking every finding field (`title`, `evidence`, `explanation`, `suggestedFix`) before rendering or persistence closed the leak.
+When an outbound draft carries a wrong number or secret, latency and silent fallbacks hurt trust. Our architecture puts deterministic TypeScript checks in front of optional AI review:
 
-## Practical Tips & Resources
+- **Strict single-source server verdict (`lib/guardian/emailServerCheck.ts` + `lib/guardian/factMatch.ts`):** Clients never override verdicts. A tiny residual-word allowlist flags added wording (`annual`, `quarterly`, `will`, `could`, `less than`, `per customer`), dropped source restrictors (`monthly`, `excluding`, `only`), and swapped `from`/`to`/`by` roles to **Needs your eyes** rather than returning silent `CLEAR`.
+- **Whole-phrase safe auto-fix:** Substitutes a figure only when metric, qualifiers, relation, direction, unit, year, and role match one source sentence cleanly — refusing to invent `Subscription revenue grew 31%` from a `31%` revenue share, or to corrupt `$12 billion` into `$12000000 billion`.
+- **Honest fail-safe Amazon Bedrock hybrid:** Optional Bedrock integration (`BEDROCK_REGION` + `BEDROCK_MODEL_ID` via Amplify Gen 3) runs only when configured and inside its isolated quota (`allowAi()`). If an enabled AI call fails or hits its limit, the draft is routed to **Needs your eyes** (`EMAIL_AI_CHECK_INCOMPLETE`), never silently passed as `CLEAR`.
+- **Server-enforced `HOLD` block & honest Ed25519 v2 proofs:** Both `/api/proof/sign` and `/api/guardian/execute` reject `HOLD` drafts with `HTTP 403 ERR_HOLD_EXECUTION_BLOCKED`. `/proof#v2...` commits via a JSON-array SHA-256 hash (eliminating delimiter collisions), omits untrusted client-supplied `foundCount`/`fixedCount`, and never renders `"signature verified"` in browsers without WebCrypto Ed25519 support.
 
-- **Write the failing test before the fix:** Every round of hardening started with a concrete failing PoC test in `tests/guardian.test.ts` before changing detection code.
-- **Never share rate-limit counters between no-AI-fee and paid endpoints:** Paid LLM guards need global caps; deterministic rules endpoints should fail open across distinct visitors and only limit abusive single IPs with clear `Retry-After` guidance.
-- **Freeze your benchmark:** Keeping `eval/guardian_eval.json` (60) and `eval/guardian_adversarial.json` (40) untouched across patches keeps regressions visible instead of letting rules chase scores.
-- **Check proxy IP headers after deploying:** Behind CloudFront, verify `clientIp()` resolves the viewer IP rather than a shared edge address.
-- **Key modules to explore:** `lib/guardian/` (pure zero-dependency TypeScript), `lib/rate-limit.ts`, and `scripts/verify_v2.mjs` (full details in [README.md](https://github.com/dividendforensics/before-you-send-v2)).
+## Three "Aha" Bugs That Hardened the App
 
-## Verification Summary
+1. **The Rate-Limiter Coupling Trap:** Sharing Bedrock's 300-total cap across free deterministic routes locked out brand-new visitors after simulated 250-IP bursts. Splitting Guardian onto its own `allowGuardian()` limiter (`300/10m` per IP, no global cap, `Retry-After` on `HTTP 429`) kept free checks resilient while guarding paid AI calls.
+2. **The `STOPWORDS` Meaning-Inversion Bug:** Ignoring words like `annual`, `will`, `under`, or `monthly` allowed `"The annual fee is $4,500"` to pass against `"The monthly fee is $4,500"`. Flipping from a broad stopword list to a tiny neutral allowlist plus reverse restrictor checks closed that entire class of errors.
+3. **The Base64url Trailing-Bits Tamper Surprise:** Flipping the last character of an 86-character base64url Ed25519 signature left unused padding bits unchanged. Our browser QA caught that immediately and now flips a non-padding signature byte in incognito verification on Ubuntu Chromium CI.
 
-| Check | Result | Notes |
+## Honest Verification & Known Limits (Rules Frozen at R9)
+
+| Evaluation / Gate | Measured Result | Transparency Note |
 | --- | --- | --- |
-| Automated unit, PoC & fuzz tests (`scripts/verify_v2.mjs`) | **71/71 pass**, 0 fail, 0 skip (`claims` 17 + `guardian` 54) | Hygiene scan: 0 secrets, 0 personal emails, 0 local paths |
-| Frozen 100-case synthetic eval (0 lines edited, real server path, Bedrock OFF) | `TP=47 TN=49 FP=1 FN=3` (`FPR 2.0%`, `FNR 6.0%`; `HOLD=48 REVIEW=21 CLEAR=31`) | All 3 FNs returned `REVIEW` (0 risky `CLEAR`); 18 benign `REVIEW` listed in `eval/GUARDIAN_EVAL_RESULTS.md` |
-| Internal 20-case post-freeze check | `TP=10 TN=9 FP=1 FN=0` | Self-authored; **not** blind or independent |
-| External AI 40-case check (pre-Round-4, non-blind) | `13/20` risky caught, `19/20` benign passed | Author read part of secret code; scored once before fixes |
-| External AI 30-case check (on `0571b5d`, non-blind) | `7/15` risky caught, `12/15` benign passed | Author read prior secret code; scored once before Round 5 |
-| Real Chromium Playwright QA + live HTTP guards | `PASS` | 250-IP 400/400 `200`, 301st single-IP `429` + `Retry-After`, `413` streaming cap, `no-store`, deadline guards, 320px/390px mobile |
+| Automated unit, PoC & fuzz tests (`scripts/verify_v2.mjs`) | **72/72 pass**, 0 fail, 0 skip | Hygiene scan: 0 secrets, 0 personal emails, 0 local paths, 0 hype |
+| Frozen 100-case eval (seen during dev, real server path, Bedrock OFF) | `TP=47 TN=49 FP=1 FN=3` (`FPR 2.0%`, `FNR 6.0%`; **`HOLD=48 REVIEW=22 CLEAR=30`**) | All 3 FNs returned `REVIEW` (0 risky `CLEAR`); 19 benign `REVIEW` listed in `eval/GUARDIAN_EVAL_RESULTS.md` |
+| R8 independent 20-case holdout (now seen) | `exact=9/20`, `caughtNotClear=17/17`, `autoFixSafe=20/20` | Prior unseen set; no risky unseen email returned `CLEAR` |
+| R9 independent 30-case unseen holdout (20 wrong + 10 right, un-tuned) | Wrong 20: `HOLD=1 / REVIEW=15 / CLEAR=4` · Right 10: `CLEAR=5 / REVIEW=4 / HOLD=1` | Disclosed verbatim without tuning; non-numeric cadence/policy rewrites (`r9_02/06/17`) & `$1,800 per seat` (`r9_10`) show why optional Bedrock semantic review matters |
+| Node 22 / Node 24 + Ubuntu Chromium CI | `verify-and-build (22)` + `verify-and-build (24)` + `browser-qa` **pass** | Real browser checks for 3-click flow, v2 proof incognito/NBSP/tamper, `403`/`409`/`413`/`429`, mobile `390px` & `320px` |
 
-Full commands, architecture details, and CI logs live in the repository [README.md](https://github.com/dividendforensics/before-you-send-v2).
+**Explicit scope boundaries:**
+- Numeric/fact comparison targets **English sentences**; Korean and other non-English drafts are routed to manual review (`REVIEW`).
+- Guards only drafts and payloads routed through this app (cannot block clicks inside Gmail or Drive web UI; attachment contents are never uploaded or scanned).
+- Single-instance memory stores `jti` replay tokens and rate limits (`per-instance` guarantee only; multi-instance strict single-use requires an approved shared store such as DynamoDB conditional write + TTL).
+- Local audit receipt history defaults to **opt-in OFF** (`saveEnabled: false`), with re-masking on restore from `localStorage`.
 
-## Lessons Learned & Known Limits
+## AWS Amplify Gen 3 Cost & Security Model
 
-- **Scope honestly:** Deterministic rules catch common formats, not everything. Known gaps intentionally left documented rather than over-fitted include: passwords split across multiple lines, unlabeled pairs like `root / <password>`, standalone `passcode` hints, driver's license numbers, and all-lowercase dictionary passwords in prose (e.g., `The password is sunshine`).
-- **App-path boundary:** Before You Send 2.0 protects drafts and payloads routed through this app; it cannot intercept clicks inside external Gmail or Google Drive web interfaces.
-- **Dry-run execution & pending external items:** `POST /api/guardian/execute` runs in `dry-run-local` mode without live SMTP/Drive writes. AWS Amplify Gen 3 deployment (`<LIVE_URL>`), `aws-amplify` skill usage logs, optional Bedrock runs on `eval/sets/blind2.json`, and independent blind usability testing remain pending owner steps.
-
-## Operating Cost (No Per-Check AI API Fee)
-
-All three Guardian gates, hashing, diffing, and PNG receipt rendering run in memory on the app server with **no per-check AI API charge**, no database storage, no external send, and no Bedrock calls (`amplify.jsonc` targets AWS Amplify Gen 3 hosting once deployed; hosting tier limits/charges are separate from the rules engine). Use synthetic or redacted data when trying the public demo. The optional v1 Bedrock integration stays off unless an owner explicitly configures `AI_MODEL_ID` with a budget cap.
+- Amplify Gen 3 Basic (`$0/mo`) shares a monthly account-wide pool (5 vCPU-hours and 400 GB-hours compute including builds, 1M CDN requests, 100 GB transfer; exceeding compute pauses the server and blocks builds). Deployments are batched rather than auto-triggered on every push.
+- Runtime secrets (`GUARDIAN_SERVER_SECRET`, fixed `GUARDIAN_PROOF_PRIVATE_KEY`) are set strictly with `--secret` separately for `preview` and `production` (never committed; production fails closed with `HTTP 503` if unset).
+- Full deploy/cost plan: [docs/AMPLIFY_DEPLOY_COST_PLAN.md](https://github.com/dividendforensics/before-you-send-v2/blob/final/judge-flow/docs/AMPLIFY_DEPLOY_COST_PLAN.md)
 
 ## Links & License
 
+- `[PENDING OWNER DEPLOY]` **Official `aws-amplify` Skill Usage Evidence:** Prior to submission, install `aws agent-toolkit add-skill --skill-name aws-amplify` after `aws login`, actively use it for the Amplify Gen 3 preview deployment and verification, and paste sanitized real usage logs here (`docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md`). *(Not yet completed locally; install-only screenshots are insufficient.)*
 - Repository (MIT License): https://github.com/dividendforensics/before-you-send-v2
 - Preserved v1 Baseline Tag: `v1.0-aws-baseline` (https://github.com/dividendforensics/before-you-send)
 - Live Amplify Preview URL: `<LIVE_URL>` *(pending owner deploy)*
-- Demo Video (`< 3 min`): `<YOUTUBE_URL>`
+- Demo Video (`< 2m35s`): `<YOUTUBE_URL>`
 
 ### YouTube Description Template (0 angle brackets)
 
 ```text
-#AWSAmplifyCompetition Before You Send 2.0 is a deterministic pre-action safety brake (no per-check AI API fee) built for AWS Amplify Gen 3. Check outbound emails, Google Drive and AWS S3/IAM sharing policies, billing cliffs, contest unique IDs and deadlines, and Quote-Locked AI claims before you send, share, or submit. Repo: https://github.com/dividendforensics/before-you-send-v2
+#AWSAmplifyCompetition Before You Send 2.0 is a zero-login pre-action safety brake built on AWS Amplify Gen 3 (Node.js 24). Catch wrong numbers, leaked keys, and risky attachments in 3 clicks, then hand recipients a stateless Ed25519 v2 proof link that flags even a single altered digit or hidden character inside their browser. Deterministic rules run at zero per-check AI API fee with optional fail-safe Amazon Bedrock review. Repo: https://github.com/dividendforensics/before-you-send-v2
 ```

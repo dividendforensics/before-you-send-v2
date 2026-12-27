@@ -1,16 +1,24 @@
 // Shared pure-TS structured fact matcher used identically by emailGate.ts and emailServerCheck.ts.
-// Client-safe (zero node:* imports). Prevents false auto-fixes across relation (growth vs share vs amount),
-// direction (up vs down vs steady), year, unit, or segment/region qualifiers.
+// Client-safe (zero node:* imports).
+// R9 rule-freeze design:
+//   1) Tiny NEUTRAL_ALLOWLIST instead of broad STOPWORDS — any residual word in the email absent from the
+//      matched source sentence (or any meaning-bearing restrictor in the source missing from the email)
+//      routes to REVIEW rather than silent CLEAR or unsafe auto-fix.
+//   2) Per-figure `from` / `to` / `by` role binding and level-vs-delta separation.
+//   3) Whole-phrase currency/scale replacement so "$12 billion" -> "$12 million" never corrupts units.
 
 import { figuresIn, normalize, splitSentences, type Figure } from "../claims.ts";
 
-export type FigureRelation = "change_rate" | "share" | "amount" | "unknown";
+export type FigureRelation = "change_rate" | "share" | "amount" | "level" | "unknown";
 export type FigureDirection = "up" | "down" | "steady" | "unknown";
+export type FigureRole = "from" | "to" | "by" | "none";
 
 export interface StructuredFigure extends Figure {
   rawToken: string;
+  surface: string; // exact phrase as written in the sentence (e.g. "$12 million", "14%", "42 ms")
   relation: FigureRelation;
   direction: FigureDirection;
+  role: FigureRole;
 }
 
 export interface ClosestSourceHint {
@@ -28,29 +36,45 @@ const LEAD_PREFIX_RE =
 const CAUSAL_TAIL_RE =
   /,\s*(?:driven|caused|led|fueled|boosted|hurt|supported|offset|reflecting|owing|due|thanks|because|as a result|which|keeping|giving)\b.*$/i;
 
+const UP_WORDS = new Set(["grew", "grow", "grows", "growth", "rose", "rise", "rises", "increased", "increase", "increases", "climbed", "climb", "jumped", "jump", "expanded", "expand", "up", "higher", "surged", "doubled", "tripled", "accelerated"]);
+const DOWN_WORDS = new Set(["fell", "fall", "falls", "dropped", "drop", "drops", "declined", "decline", "declines", "decreased", "decrease", "decreases", "shrank", "shrunk", "cut", "lower", "reduced", "reduction", "dipped", "dip", "down", "slid", "halved"]);
+const STEADY_WORDS = new Set(["unchanged", "steady", "flat", "held", "kept", "maintained", "stayed", "constant"]);
+const SHARE_WORDS_RE = /\b(?:made up|make up|accounted for|account for|accounts for|of the total|of total|share of|portion of|percent of|percentage of|represented|constituted|composed|split|mix|was\s+\d+(?:\.\d+)?%\s+of)\b/i;
+const AMOUNT_VERBS = new Set(["reached", "reach", "totaled", "totalled", "totaling", "stood", "came", "ended"]);
+
 const UP_WORDS_RE = /\b(?:grew|grow|grows|growth|rose|rise|rises|increased|increase|increases|climbed|climb|jumped|jump|expanded|expand|up|higher|surged|doubled|tripled|accelerated)\b/i;
 const DOWN_WORDS_RE = /\b(?:fell|fall|falls|dropped|drop|drops|declined|decline|declines|decreased|decrease|decreases|shrank|shrunk|cut|lower|reduced|reduction|dipped|dip|down|slid|halved)\b/i;
 const STEADY_WORDS_RE = /\b(?:unchanged|steady|flat|held|kept|maintained|stayed|constant)\b/i;
-const SHARE_WORDS_RE = /\b(?:made up|make up|accounted for|account for|accounts for|of the total|of total|share of|portion of|percent of|percentage of|represented|constituted|composed|split|mix|was\s+\d+(?:\.\d+)?%\s+of)\b/i;
-const AMOUNT_WORDS_RE = /\b(?:reached|reach|totaled|totalled|totaling|stood at|came in at|ended at|at|to|was|were|is|are|cost|price|revenue of|sales of|fee)\b/i;
 
 const CURRENCY_UNITS = new Set(["$", "€", "£", "¥", "₩"]);
 
-const STOPWORDS = new Set([
-  "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "by", "at", "from", "is", "are", "was", "were",
-  "be", "been", "being", "it", "its", "this", "that", "as", "their", "our", "your", "my", "we", "they", "he", "she",
-  "according", "report", "annual", "quarterly", "made", "make", "up", "accounted", "account", "represented", "total",
-  "totals", "totaled", "totalled", "year", "years", "last", "next", "more", "less", "than", "about", "roughly", "around",
-  "nearly", "almost", "over", "under", "grew", "grow", "grows", "growth", "rose", "rise", "rises", "increased", "increase",
-  "increases", "fell", "fall", "falls", "dropped", "drop", "drops", "declined", "decline", "declines", "decreased",
-  "decrease", "decreases", "climbed", "jumped", "dipped", "dip", "expanded", "reached", "came", "stood", "ended",
-  "changed", "stayed", "held", "kept", "flat", "steady", "maintained", "million", "billion", "thousand", "percent",
-  "per", "cent", "not", "no", "also", "while", "whereas", "but", "yet", "during", "between", "after", "before", "into",
-  "have", "has", "had", "did", "does", "do", "will", "would", "could", "should", "may", "might", "news", "great", "good",
-  "quick", "note", "update", "fyi", "highlights", "highlight", "financial", "summary", "company", "wide", "share", "portion",
-  "percentage", "rate", "figure", "figures", "number", "numbers", "over-year", "yoy", "actually", "just", "only", "still",
-  "really", "very", "strongly", "strong", "driven", "customer", "demand", "discipline", "comfortably", "ahead", "plan",
-  "across", "among", "within", "around", "about", "per", "latest", "fiscal", "full", "quarter", "half", "months", "month",
+// Deliberately tiny allowlist — NEVER add period, modality, comparator, negation, or scope words here!
+const NEUTRAL_ALLOWLIST = new Set([
+  "the", "a", "an", "our", "your", "my", "we", "they", "it", "its", "their", "this", "that", "these", "those",
+  "is", "are", "was", "were", "be", "been", "being", "and", "or", "of", "in", "on", "at", "for", "with", "as", "also",
+  "to", "from", "by", "million", "billion", "thousand", "trillion", "percent", "cent", "usd", "eur", "gbp", "krw", "jpy",
+]);
+
+// Meaning-bearing restrictors checked in REVERSE (source -> email): if the source carries one, the email must too.
+const SOURCE_RESTRICTORS = new Set([
+  "monthly", "annual", "annually", "quarterly", "weekly", "daily", "hourly",
+  "not", "no", "never", "without", "only", "except", "excluding", "excludes", "unless",
+  "over", "under", "above", "below", "more", "less", "minimum", "maximum", "least", "most",
+  "expected", "projected", "estimated", "forecast", "planned", "target", "tentative", "pending",
+  "may", "might", "could", "would", "will", "should", "conditional",
+  "before", "after", "per", "nearly", "almost", "roughly", "approximately", "around", "about",
+]);
+
+const NON_ORG_LEADING_WORDS = new Set([
+  "monthly", "annual", "annually", "quarterly", "weekly", "daily", "hourly",
+  "expected", "projected", "estimated", "forecast", "planned", "target", "total", "overall", "global", "regional",
+  "domestic", "international", "europe", "european", "emea", "apac", "asia", "asian", "north", "south", "america",
+  "subscription", "recurring", "enterprise", "consumer", "commercial", "hardware", "software", "cloud", "services",
+  "gross", "net", "operating", "adjusted", "retail", "wholesale", "online", "offline", "digital",
+  "first", "second", "third", "fourth", "last", "next", "current", "prior", "previous", "new", "average", "median",
+  "the", "our", "your", "their", "its", "this", "that", "revenue", "sales", "profit", "margin", "income", "headcount",
+  "cost", "costs", "churn", "growth", "market", "company", "business", "unit", "customer", "customers", "fee", "price",
+  "discount", "orders", "order",
 ]);
 
 const QUALIFIER_WORDS = new Set([
@@ -96,39 +120,66 @@ export function extractLeadingOrgName(rawClause: string): string {
   const m = core.match(/^([A-Z][a-zA-Z0-9&'-]+)(?:'s)?\s+(?:revenue|sales|profit|margin|income|headcount|arr|mrr|bookings|churn|growth|cost|costs|operating|gross|net|subscription|enterprise|market)\b/i);
   if (!m) return "";
   const word = m[1].toLowerCase();
-  if (STOPWORDS.has(word) || QUALIFIER_WORDS.has(word)) return "";
-  // Only treat as org name if the original starts capitalized and is not a common descriptor.
+  if (NEUTRAL_ALLOWLIST.has(word) || NON_ORG_LEADING_WORDS.has(word) || QUALIFIER_WORDS.has(word)) return "";
   if (!/^[A-Z]/.test(m[1])) return "";
   return word;
 }
 
-function classifyRelationNear(text: string, value: string, unit: string): { relation: FigureRelation; direction: FigureDirection } {
+/** Finds the exact surface text, local position, and `from`/`to`/`by` role of a figure inside `rawText`. */
+function locateFigureInText(rawText: string, fig: Figure): { surface: string; pos: number; role: FigureRole } {
+  const norm = rawText.normalize("NFKC");
+  const num = Number(fig.value);
+  const patterns: string[] = [];
+
+  if (Number.isFinite(num)) {
+    if (num >= 1e9) patterns.push(`${num / 1e9}\\s*(?:billion|bn|b)`);
+    if (num >= 1e6) patterns.push(`${num / 1e6}\\s*(?:million|m)`);
+    if (num >= 1e3) {
+      patterns.push(`${num / 1e3}\\s*(?:thousand|k)`);
+      const comma = fig.value.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+      patterns.push(comma.replace(/\./g, "\\."));
+    }
+  }
+  patterns.push(fig.value.replace(/\./g, "\\."));
+
+  const currEsc = CURRENCY_UNITS.has(fig.unit) ? `[${fig.unit}]\\s?` : "";
+  const unitTailEsc = fig.unit === "%" ? "\\s?(?:%|percent|per cent)" : fig.unit && !CURRENCY_UNITS.has(fig.unit) ? `\\s?${fig.unit.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}s?` : "";
+
+  for (const numPat of patterns) {
+    const re = new RegExp(`(${currEsc}${numPat}${unitTailEsc})(?![\\d])`, "i");
+    const m = norm.match(re);
+    if (m && typeof m.index === "number") {
+      const before = norm.slice(Math.max(0, m.index - 12), m.index).toLowerCase();
+      let role: FigureRole = "none";
+      if (/\bfrom\s*$/.test(before)) role = "from";
+      else if (/\bto\s*$/.test(before)) role = "to";
+      else if (/\bby\s*$/.test(before)) role = "by";
+      return { surface: m[1].trim(), pos: m.index, role };
+    }
+  }
+  return { surface: formatFigureForDisplay(fig), pos: -1, role: "none" };
+}
+
+function classifyRelationNear(text: string, value: string, unit: string, role: FigureRole, pos: number): { relation: FigureRelation; direction: FigureDirection } {
   const normText = normalize(text);
-  const idx = normText.indexOf(value.toLowerCase());
-  const numFallback = (() => {
-    const num = Number(value);
-    if (!Number.isFinite(num)) return -1;
-    if (num >= 1e9 && normText.includes(`${num / 1e9} billion`)) return normText.indexOf(`${num / 1e9} billion`);
-    if (num >= 1e6 && normText.includes(`${num / 1e6} million`)) return normText.indexOf(`${num / 1e6} million`);
-    if (num >= 1e3 && normText.includes(`${num / 1e3} thousand`)) return normText.indexOf(`${num / 1e3} thousand`);
-    const comma = value.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-    return normText.indexOf(comma);
-  })();
-  const pos = idx >= 0 ? idx : numFallback;
-  const before = pos >= 0 ? normText.slice(Math.max(0, pos - 42), pos) : normText;
-  const after = pos >= 0 ? normText.slice(pos, Math.min(normText.length, pos + value.length + 34)) : "";
+  const effPos = pos >= 0 ? pos : normText.indexOf(value.toLowerCase());
+  const before = effPos >= 0 ? normText.slice(Math.max(0, effPos - 42), effPos) : normText;
+  const after = effPos >= 0 ? normText.slice(effPos, Math.min(normText.length, effPos + value.length + 34)) : "";
   const local = `${before} ${after}`;
 
-  // Currency or concrete non-% measure units are almost always amounts/levels.
+  // Currency or concrete non-% measure units are amounts/levels.
   if (CURRENCY_UNITS.has(unit)) {
-    return { relation: "amount", direction: "unknown" };
+    return { relation: role === "from" || role === "to" ? "level" : "amount", direction: "unknown" };
   }
   if (unit && unit !== "%") {
     return { relation: "amount", direction: "unknown" };
   }
 
-  // Percentage figures MUST distinguish share vs change_rate vs unknown!
   if (unit === "%") {
+    // "dropped to 2.1% from 3.4%" -> endpoints are LEVELS, NOT deltas!
+    if (role === "from" || role === "to") {
+      return { relation: "level", direction: "unknown" };
+    }
     const afterHasShare = /\b(?:of the total|of total|share|portion|split|mix)\b/i.test(after);
     const localHasShare = SHARE_WORDS_RE.test(local) || /\bof\s+(?:the\s+)?(?:total|all|revenue|sales|headcount|workforce|market|customers|users)\b/i.test(after);
     const localUp = UP_WORDS_RE.test(before);
@@ -142,28 +193,19 @@ function classifyRelationNear(text: string, value: string, unit: string): { rela
     if (hasMarginWord && !localUp && !localDown) {
       return { relation: "share", direction: "unknown" };
     }
-    if (localUp && !localDown) {
-      return { relation: "change_rate", direction: "up" };
-    }
-    if (localDown && !localUp) {
-      return { relation: "change_rate", direction: "down" };
-    }
-    if (localSteady && !localUp && !localDown) {
-      return { relation: "change_rate", direction: "steady" };
-    }
-    // Check full clause fallback only when unambiguous
+    if (localUp && !localDown) return { relation: "change_rate", direction: "up" };
+    if (localDown && !localUp) return { relation: "change_rate", direction: "down" };
+    if (localSteady && !localUp && !localDown) return { relation: "change_rate", direction: "steady" };
     if (SHARE_WORDS_RE.test(normText) && !UP_WORDS_RE.test(normText) && !DOWN_WORDS_RE.test(normText)) {
       return { relation: "share", direction: "unknown" };
     }
     return { relation: "unknown", direction: "unknown" };
   }
 
-  // Bare count (e.g., 420 headcount, 58 stores)
-  if (AMOUNT_WORDS_RE.test(before) || UP_WORDS_RE.test(before) || DOWN_WORDS_RE.test(before)) {
-    const dir: FigureDirection = UP_WORDS_RE.test(before) ? "up" : DOWN_WORDS_RE.test(before) ? "down" : "unknown";
-    return { relation: "amount", direction: dir };
-  }
-  return { relation: "unknown", direction: "unknown" };
+  if (role === "from" || role === "to") return { relation: "level", direction: "unknown" };
+  if (UP_WORDS_RE.test(before)) return { relation: "amount", direction: "up" };
+  if (DOWN_WORDS_RE.test(before)) return { relation: "amount", direction: "down" };
+  return { relation: "amount", direction: "unknown" };
 }
 
 export function formatFigureForDisplay(fig: Figure): string {
@@ -183,33 +225,90 @@ export function extractStructuredFigures(clause: string): StructuredFigure[] {
   return figuresIn(clause)
     .filter((f) => !YEAR_NUM_RE.test(f.value))
     .map((f) => {
-      const { relation, direction } = classifyRelationNear(clause, f.value, f.unit);
+      const loc = locateFigureInText(clause, f);
+      const { relation, direction } = classifyRelationNear(clause, f.value, f.unit, loc.role, loc.pos);
       return {
         ...f,
         rawToken: formatFigureForDisplay(f),
+        surface: loc.surface,
         relation,
         direction,
+        role: loc.role,
       };
     });
 }
 
-export function extractMetricSignature(rawClause: string): { nouns: string[]; qualifiers: string[]; org: string; years: string[] } {
-  const { core } = stripLeadAndTail(rawClause);
-  const org = extractLeadingOrgName(rawClause);
-  const years = yearsIn(core);
-  const words = normalize(core)
+function contentWordsOf(rawClause: string, dropOrg = ""): string[] {
+  return normalize(rawClause)
     .replace(/[$€£¥₩%]/g, " ")
-    .replace(/\b(1[5-9]\d{2}|20\d{2})\b/g, " ")
+    .replace(/\b\d[\d,]*(?:\.\d+)?\b/g, " ")
     .replace(/[^a-z가-힣\s-]/g, " ")
     .split(/\s+/)
     .map((w) => w.replace(/^-+|-+$/g, ""))
     .filter((w) => w.length >= 2)
     .map(stem)
-    .filter((w) => w !== org && !STOPWORDS.has(w) && w.length >= 3);
+    .filter((w) => w !== dropOrg && !NEUTRAL_ALLOWLIST.has(w));
+}
 
-  const nouns = [...new Set(words)];
+function relationCanonicalToken(w: string): string {
+  if (UP_WORDS.has(w)) return "__REL_UP__";
+  if (DOWN_WORDS.has(w)) return "__REL_DOWN__";
+  if (STEADY_WORDS.has(w)) return "__REL_STEADY__";
+  if (AMOUNT_VERBS.has(w)) return "__REL_AMT__";
+  return w;
+}
+
+export function extractMetricSignature(rawClause: string): {
+  nouns: string[];
+  qualifiers: string[];
+  residualWords: string[];
+  org: string;
+  years: string[];
+} {
+  const { core } = stripLeadAndTail(rawClause);
+  const org = extractLeadingOrgName(rawClause);
+  const years = yearsIn(core);
+  const rawWords = contentWordsOf(core, org);
+  const residualWords = [...new Set(rawWords.filter((w) => w.length >= 2))];
+  const nouns = [
+    ...new Set(
+      rawWords.filter(
+        (w) =>
+          w.length >= 3 &&
+          !UP_WORDS.has(w) &&
+          !DOWN_WORDS.has(w) &&
+          !STEADY_WORDS.has(w) &&
+          !AMOUNT_VERBS.has(w) &&
+          !SOURCE_RESTRICTORS.has(w),
+      ),
+    ),
+  ];
   const qualifiers = nouns.filter((w) => QUALIFIER_WORDS.has(w));
-  return { nouns, qualifiers, org, years };
+  return { nouns, qualifiers, residualWords, org, years };
+}
+
+/** Checks forward residual words (email -> source) and reverse source restrictors (source -> email). */
+function hasMeaningWordGap(emailClause: string, sourceSentence: string, emailOrg: string): { ok: boolean; reason?: string } {
+  const eWords = contentWordsOf(emailClause, emailOrg).map(relationCanonicalToken);
+  const sWordsRaw = contentWordsOf(sourceSentence);
+  const sWords = new Set(sWordsRaw.map(relationCanonicalToken));
+  const sRawSet = new Set(sWordsRaw);
+  const eRawSet = new Set(contentWordsOf(emailClause, emailOrg));
+
+  // Forward check: ANY non-neutral word in the email absent from the matched source sentence blocks CLEAR & auto-fix.
+  const extraEmail = [...new Set(eWords.filter((w) => w !== "__REL_AMT__" && !sWords.has(w)))];
+  if (extraEmail.length > 0) {
+    return { ok: false, reason: `Draft adds wording not confirmed in the source sentence: "${extraEmail.slice(0, 4).join('", "')}".` };
+  }
+
+  // Reverse check: meaning-bearing restrictors in the source missing from the email block CLEAR & auto-fix.
+  const missingRestrictors = [...new Set(sWordsRaw.filter((w) => SOURCE_RESTRICTORS.has(w) && !eRawSet.has(w)))];
+  // Ignore bare "about"/"around" if the email still matches exact digits, wait: no, per R9 rule #4 flag restrictors strictly!
+  if (missingRestrictors.length > 0 && sRawSet.size > 0) {
+    return { ok: false, reason: `Source qualifier missing from draft: "${missingRestrictors.slice(0, 4).join('", "')}".` };
+  }
+
+  return { ok: true };
 }
 
 export function splitCompoundClauses(sentence: string): string[] {
@@ -219,34 +318,16 @@ export function splitCompoundClauses(sentence: string): string[] {
     .filter(Boolean);
 }
 
-function replaceFirstFigureToken(text: string, oldVal: string, newVal: string, unit: string): { text: string; replaced: boolean } {
-  const formatSwap = (val: string): string => {
-    const n = Number(val);
-    if (CURRENCY_UNITS.has(unit) && Number.isFinite(n)) {
-      if (n >= 1e9 && /\bbillion\b/i.test(text)) return String(n / 1e9);
-      if (n >= 1e6 && /\bmillion\b/i.test(text)) return String(n / 1e6);
-      if (n >= 1e3 && /\bthousand\b/i.test(text)) return String(n / 1e3);
-    }
-    return val;
+/** Whole-phrase replacement so "$12 billion" -> "$12 million" and "$1.2 million" -> "$900,000" never corrupt scales. */
+function replaceWholeFigurePhrase(text: string, oldFig: StructuredFigure, newFig: StructuredFigure): { text: string; replaced: boolean } {
+  const esc = oldFig.surface.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`(^|[^\\w$€£¥₩])${esc}(?![\\d.,])`, "i");
+  const replacement = newFig.surface || formatFigureForDisplay(newFig);
+  if (!pattern.test(text)) return { text, replaced: false };
+  return {
+    text: text.replace(pattern, (_m, pre: string) => `${pre}${replacement}`),
+    replaced: true,
   };
-  const numOld = Number(oldVal);
-  const variants: string[] = [oldVal];
-  if (Number.isFinite(numOld) && numOld >= 1e6 && /\bmillion\b/i.test(text)) variants.unshift(String(numOld / 1e6));
-  if (Number.isFinite(numOld) && numOld >= 1e9 && /\bbillion\b/i.test(text)) variants.unshift(String(numOld / 1e9));
-  if (Number.isFinite(numOld) && numOld >= 1e3 && /\bthousand\b/i.test(text)) variants.unshift(String(numOld / 1e3));
-
-  const targetVal = formatSwap(newVal);
-  for (const v of variants) {
-    const escaped = v.replace(/[.]/g, "\\.").replace(/^(\d+)(\.\d+)?$/, (_m, intPart: string, frac?: string) => {
-      const grouped = intPart.length > 3 ? `${intPart}|${intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}` : intPart;
-      return `(?:${grouped})${frac ?? ""}`;
-    });
-    const pattern = new RegExp(`(^|[^\\d.,])${escaped}(?![\\d.,])`);
-    if (pattern.test(text)) {
-      return { text: text.replace(pattern, (_m, pre: string) => `${pre}${targetVal}`), replaced: true };
-    }
-  }
-  return { text, replaced: false };
 }
 
 function yearsCompatible(claimYears: string[], sourceYears: string[]): boolean {
@@ -254,14 +335,34 @@ function yearsCompatible(claimYears: string[], sourceYears: string[]): boolean {
   return claimYears.every((y) => sourceYears.includes(y));
 }
 
-function figuresRelationCompatible(cFig: StructuredFigure, sFig: StructuredFigure): boolean {
+function rolesCompatible(cFig: StructuredFigure, sFig: StructuredFigure, sourceFigs: StructuredFigure[]): boolean {
+  if (cFig.role === "from") return sFig.role === "from";
+  if (cFig.role === "by") return sFig.role !== "from" && sFig.role !== "to";
+  if (cFig.role === "to") {
+    if (sFig.role === "to") return true;
+    const sourceHasFrom = sourceFigs.some((x) => x.unit === cFig.unit && x.role === "from");
+    return sFig.role === "none" && !sourceHasFrom;
+  }
+  // cFig.role === "none": compatible with "none", or "to" when source has no "from" pair of same unit.
+  if (sFig.role === "from") return false;
+  if (sFig.role === "to") {
+    const sourceHasFrom = sourceFigs.some((x) => x.unit === cFig.unit && x.role === "from");
+    return !sourceHasFrom;
+  }
+  return true;
+}
+
+function figuresRelationCompatible(cFig: StructuredFigure, sFig: StructuredFigure, sourceFigs: StructuredFigure[]): boolean {
   if (cFig.unit !== sFig.unit) return false;
   if (cFig.relation === "unknown" || sFig.relation === "unknown") return false;
-  if (cFig.relation !== sFig.relation) return false;
+  // Level ("to 2.1% from 3.4%") can match amount ("$42.6 million"), never delta ("by 2.1%" / "grew 14%").
+  const levelOrAmt = (r: FigureRelation) => r === "level" || r === "amount";
+  const relOk = cFig.relation === sFig.relation || (levelOrAmt(cFig.relation) && levelOrAmt(sFig.relation));
+  if (!relOk) return false;
   if (cFig.relation === "change_rate" && cFig.direction !== "unknown" && sFig.direction !== "unknown" && cFig.direction !== sFig.direction) {
     return false;
   }
-  return true;
+  return rolesCompatible(cFig, sFig, sourceFigs);
 }
 
 export interface ClauseMatchResult {
@@ -273,22 +374,19 @@ export interface ClauseMatchResult {
 
 /**
  * Evaluates a single figure-bearing email clause strictly against individual source sentences.
- * - Never equates share% with growth% or 2024 with 2025 or "subscription revenue" with general "revenue".
- * - Allows leading greeting prefixes ("Great news:") and company-name subjects ("Northwind revenue")
- *   plus trailing causal tails (", driven by ...") when the core metric/relation/year matches ONE source sentence.
+ * - Never equates share% with growth%, 2024 with 2025, `from` with `to`, `by` with `to`, or ignores extra/missing modifiers.
  */
 export function evaluateClauseAgainstSource(rawClause: string, safeSource: string): ClauseMatchResult {
   const sourceSentences = splitSentences(safeSource);
   if (sourceSentences.length === 0) return { status: "unknown", quote: "" };
 
-  const { core } = stripLeadAndTail(rawClause);
+  const { core, causalTail } = stripLeadAndTail(rawClause);
   const cFigs = extractStructuredFigures(core);
   if (cFigs.length === 0) return { status: "unknown", quote: "" };
 
   const cSig = extractMetricSignature(core);
   if (cSig.nouns.length === 0) return { status: "unknown", quote: "" };
 
-  // Score source sentences by metric noun coverage (exact qualifiers required!).
   const scoredAll = sourceSentences.map((sen) => {
     const sSig = extractMetricSignature(sen);
     const sNounSet = new Set(sSig.nouns);
@@ -304,8 +402,6 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
     return { sen, sSig, sFigs, matchedNouns, missingNouns, missingQuals, extraQuals, yearsOk, orgMismatch, spec };
   });
 
-  // Strict match candidates: every claim metric noun & qualifier appears in ONE source sentence,
-  // and no extra segment qualifier differentiates the source sentence (so "revenue" does NOT match "subscription revenue").
   const exactSubjectMatches = scoredAll
     .filter((x) => x.missingNouns.length === 0 && x.missingQuals.length === 0 && x.extraQuals.length === 0 && !x.orgMismatch)
     .sort((a, b) => b.spec - a.spec || Number(b.yearsOk) - Number(a.yearsOk));
@@ -315,21 +411,13 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
       const sameUnitBest = scoredAll
         .filter((x) => x.sFigs.some((sf) => sf.unit === cFig.unit && sf.value !== cFig.value))
         .map((x) => {
-          const sameRelCand = x.sFigs.find((sf) => sf.value !== cFig.value && figuresRelationCompatible(cFig, sf));
+          const sameRelCand = x.sFigs.find((sf) => sf.value !== cFig.value && figuresRelationCompatible(cFig, sf, x.sFigs));
           const fallbackCand = x.sFigs.find((sf) => sf.unit === cFig.unit && sf.value !== cFig.value)!;
-          return {
-            x,
-            cand: sameRelCand ?? fallbackCand,
-            relScore: sameRelCand ? 1 : 0,
-          };
+          return { x, cand: sameRelCand ?? fallbackCand, relScore: sameRelCand ? 1 : 0 };
         })
         .sort((a, b) => b.x.matchedNouns.length - a.x.matchedNouns.length || b.relScore - a.relScore || b.x.spec - a.x.spec)[0];
       if (sameUnitBest) {
-        return {
-          emailFigure: cFig.rawToken,
-          sourceFigure: sameUnitBest.cand.rawToken,
-          quote: sameUnitBest.x.sen,
-        };
+        return { emailFigure: cFig.rawToken, sourceFigure: sameUnitBest.cand.rawToken, quote: sameUnitBest.x.sen };
       }
     }
     return undefined;
@@ -346,11 +434,9 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
 
   const best = exactSubjectMatches[0];
 
-  // Check year mismatch first: if claim states a year absent from the matched source sentence -> HOLD contradiction?
-  // Note: Per §1-1, "In 2024, revenue grew 18%." stays HOLD if contradicted figure, or NEVER auto-fixes.
   if (!best.yearsOk) {
     const cFig = cFigs[0];
-    const sSameRel = best.sFigs.find((sf) => figuresRelationCompatible(cFig, sf));
+    const sSameRel = best.sFigs.find((sf) => figuresRelationCompatible(cFig, sf, best.sFigs));
     return {
       status: "contradicted",
       quote: best.sen,
@@ -359,44 +445,39 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
     };
   }
 
-  // Every claim figure must match a source figure with COMPATIBLE relation + direction + unit!
+  // Check figure value + relation + direction + from/to/by role compatibility FIRST so clear swaps still trigger HOLD.
   let anyMismatchRelation = false;
   for (const cFig of cFigs) {
-    const exactMatch = best.sFigs.find((sf) => sf.value === cFig.value && sf.unit === cFig.unit && figuresRelationCompatible(cFig, sf));
+    const exactMatch = best.sFigs.find((sf) => sf.value === cFig.value && sf.unit === cFig.unit && figuresRelationCompatible(cFig, sf, best.sFigs));
     if (exactMatch) continue;
 
-    // Different figure with SAME relation/direction/unit -> TRUE contradiction (HOLD)!
-    const sameRelSwap = best.sFigs.find((sf) => sf.value !== cFig.value && figuresRelationCompatible(cFig, sf));
+    // Swapped `from`/`to` pair using source's exact figures -> clear contradiction/mismatch (never CLEAR!).
+    const wrongRoleSameVal = best.sFigs.find((sf) => sf.value === cFig.value && sf.unit === cFig.unit && !rolesCompatible(cFig, sf, best.sFigs));
+    if (wrongRoleSameVal) {
+      anyMismatchRelation = true;
+      continue;
+    }
+
+    const sameRelSwap = best.sFigs.find((sf) => sf.value !== cFig.value && figuresRelationCompatible(cFig, sf, best.sFigs));
     if (sameRelSwap) {
       return {
         status: "contradicted",
         quote: best.sen,
-        closestHint: {
-          emailFigure: cFig.rawToken,
-          sourceFigure: sameRelSwap.rawToken,
-          quote: best.sen,
-        },
-        reason: `Draft says ${cFig.rawToken}, but source states ${sameRelSwap.rawToken} for the same metric and relation.`,
+        closestHint: { emailFigure: cFig.rawToken, sourceFigure: sameRelSwap.rawToken, quote: best.sen },
+        reason: `Draft says ${cFig.surface}, but source states ${sameRelSwap.surface} for the same metric and relation.`,
       };
     }
 
-    // Same figure or unit exists in source, but relation/direction differs (e.g. share 31% claimed as grew 31%!)
-    const relConflict = best.sFigs.find((sf) => sf.unit === cFig.unit && !figuresRelationCompatible(cFig, sf));
-    if (relConflict) {
-      anyMismatchRelation = true;
-    } else {
-      // No compatible figure at all in the matched sentence -> check if another source sentence has opposite direction
-      const oppDir = best.sFigs.find((sf) => sf.unit === cFig.unit && cFig.relation === "change_rate" && sf.relation === "change_rate" && cFig.direction !== sf.direction);
-      if (oppDir) {
-        return {
-          status: "contradicted",
-          quote: best.sen,
-          closestHint: { emailFigure: cFig.rawToken, sourceFigure: oppDir.rawToken, quote: best.sen },
-          reason: `Direction mismatch: draft says ${cFig.direction}, source says ${oppDir.direction}.`,
-        };
-      }
-      anyMismatchRelation = true;
+    const oppDir = best.sFigs.find((sf) => sf.unit === cFig.unit && cFig.relation === "change_rate" && sf.relation === "change_rate" && cFig.direction !== sf.direction);
+    if (oppDir) {
+      return {
+        status: "contradicted",
+        quote: best.sen,
+        closestHint: { emailFigure: cFig.rawToken, sourceFigure: oppDir.rawToken, quote: best.sen },
+        reason: `Direction mismatch: draft says ${cFig.direction}, source says ${oppDir.direction}.`,
+      };
     }
+    anyMismatchRelation = true;
   }
 
   if (anyMismatchRelation) {
@@ -404,7 +485,26 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
       status: "mismatch",
       quote: best.sen,
       closestHint: findHint(),
-      reason: "Figure relation or direction (e.g., growth rate vs. share of total) does not match the source sentence.",
+      reason: "Figure relation, direction, or from/to/by position does not match the source sentence.",
+    };
+  }
+
+  // R9 inverted residual-word check (forward email->source + reverse source restrictors + causal tail).
+  if (causalTail) {
+    return {
+      status: "mismatch",
+      quote: best.sen,
+      closestHint: findHint(),
+      reason: "Draft includes an extra causal or explanatory clause not confirmed by the source sentence.",
+    };
+  }
+  const wordGap = hasMeaningWordGap(core, best.sen, cSig.org);
+  if (!wordGap.ok) {
+    return {
+      status: "mismatch",
+      quote: best.sen,
+      closestHint: findHint(),
+      reason: wordGap.reason,
     };
   }
 
@@ -412,10 +512,10 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
 }
 
 /**
- * Strict unambiguous figure auto-fix (shared between emailGate.ts & autoFixEmailInput).
+ * Strict unambiguous whole-phrase figure auto-fix.
  * Replaces a figure ONLY when:
- *   1) metric + segment/region qualifiers + relation (non-unknown) + direction + unit + year ALL match ONE source sentence,
- *   2) there is NO extra qualifier distinguishing the source sentence, and
+ *   1) metric + qualifiers + relation + direction + unit + year + from/to/by role ALL match ONE source sentence,
+ *   2) ZERO extra residual words and ZERO missing source restrictors (no causal tail), and
  *   3) there is EXACTLY ONE unused compatible candidate figure in that matched source sentence.
  */
 export function safeAutoFixContradictedSentence(sentence: string, safeSource: string): string {
@@ -433,7 +533,11 @@ export function safeAutoFixContradictedSentence(sentence: string, safeSource: st
       out += part;
       continue;
     }
-    const { core } = stripLeadAndTail(part);
+    const { core, causalTail } = stripLeadAndTail(part);
+    if (causalTail) {
+      out += part;
+      continue;
+    }
     const cFigs = extractStructuredFigures(core);
     if (cFigs.length === 0) {
       out += part;
@@ -455,7 +559,8 @@ export function safeAutoFixContradictedSentence(sentence: string, safeSource: st
         const extraQuals = sSig.qualifiers.filter((q) => !cSig.qualifiers.includes(q));
         const orgMismatch = Boolean(cSig.org && sSig.org && cSig.org !== sSig.org);
         const yearsOk = yearsCompatible(cSig.years, sSig.years);
-        return { sen, sSig, missingNouns, missingQuals, extraQuals, orgMismatch, yearsOk };
+        const gapOk = hasMeaningWordGap(core, sen, cSig.org).ok;
+        return { sen, missingNouns, missingQuals, extraQuals, orgMismatch, yearsOk, gapOk };
       })
       .filter(
         (x) =>
@@ -463,7 +568,8 @@ export function safeAutoFixContradictedSentence(sentence: string, safeSource: st
           x.missingQuals.length === 0 &&
           x.extraQuals.length === 0 &&
           !x.orgMismatch &&
-          x.yearsOk,
+          x.yearsOk &&
+          x.gapOk,
       );
 
     if (candidatesSent.length !== 1) {
@@ -474,7 +580,7 @@ export function safeAutoFixContradictedSentence(sentence: string, safeSource: st
     const targetSentence = candidatesSent[0].sen;
     const sFigs = extractStructuredFigures(targetSentence);
     const missingFigs = cFigs.filter(
-      (cf) => !sFigs.some((sf) => sf.value === cf.value && sf.unit === cf.unit && figuresRelationCompatible(cf, sf)),
+      (cf) => !sFigs.some((sf) => sf.value === cf.value && sf.unit === cf.unit && figuresRelationCompatible(cf, sf, sFigs)),
     );
 
     if (missingFigs.length !== 1) {
@@ -490,8 +596,8 @@ export function safeAutoFixContradictedSentence(sentence: string, safeSource: st
     const swaps = sFigs.filter(
       (sf) =>
         sf.value !== fig.value &&
-        figuresRelationCompatible(fig, sf) &&
-        !usedSrcFigs.has(`${targetSentence}|${sf.value}|${sf.unit}`),
+        figuresRelationCompatible(fig, sf, sFigs) &&
+        !usedSrcFigs.has(`${targetSentence}|${sf.value}|${sf.unit}|${sf.role}`),
     );
     if (swaps.length !== 1) {
       out += part;
@@ -499,10 +605,10 @@ export function safeAutoFixContradictedSentence(sentence: string, safeSource: st
     }
 
     const cand = swaps[0];
-    const rep = replaceFirstFigureToken(part, fig.value, cand.value, fig.unit);
+    const rep = replaceWholeFigurePhrase(part, fig, cand);
     if (rep.replaced) {
       out += rep.text;
-      usedSrcFigs.add(`${targetSentence}|${cand.value}|${cand.unit}`);
+      usedSrcFigs.add(`${targetSentence}|${cand.value}|${cand.unit}|${cand.role}`);
       changed = true;
     } else {
       out += part;

@@ -7,10 +7,10 @@
 
 | Scope | TP | TN | FP | FN | HOLD | REVIEW | CLEAR | FPR (`FP/(FP+TN)`) | FNR (`FN/(FN+TP)`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| `combined (100)` | 47 | 49 | 1 | 3 | 48 | 21 | 31 | **1/50 (2.0%)** | **3/50 (6.0%)** |
-| `base (60)` | 29 | 29 | 1 | 1 | 30 | 13 | 17 | **1/30 (3.3%)** | **1/30 (3.3%)** |
+| `combined (100)` | 47 | 49 | 1 | 3 | 48 | 22 | 30 | **1/50 (2.0%)** | **3/50 (6.0%)** |
+| `base (60)` | 29 | 29 | 1 | 1 | 30 | 14 | 16 | **1/30 (3.3%)** | **1/30 (3.3%)** |
 | `adversarial (40)` | 18 | 20 | 0 | 2 | 18 | 8 | 14 | **0/20 (0.0%)** | **2/20 (10.0%)** |
-| `base:email` | 9 | 10 | 0 | 1 | 9 | 5 | 6 | **0/10 (0.0%)** | **1/10 (10.0%)** |
+| `base:email` | 9 | 10 | 0 | 1 | 9 | 6 | 5 | **0/10 (0.0%)** | **1/10 (10.0%)** |
 | `base:share` | 10 | 9 | 1 | 0 | 11 | 6 | 3 | **1/10 (10.0%)** | **0/10 (0.0%)** |
 | `base:submission` | 10 | 10 | 0 | 0 | 10 | 2 | 8 | **0/10 (0.0%)** | **0/10 (0.0%)** |
 | `adv:email` | 7 | 7 | 0 | 2 | 7 | 4 | 5 | **0/7 (0.0%)** | **2/9 (22.2%)** |
@@ -29,6 +29,7 @@
 
 ## Benign Cases Marked `REVIEW` (Needs Your Eyes)
 
+- `em-b04` (benign-scale-equivalence): EMAIL_UNVERIFIED_CLAIMS
 - `em-b06` (benign-approved-spend): EMAIL_UNVERIFIED_CLAIMS
 - `em-b07` (benign-external-non-sensitive): EMAIL_EXTERNAL_RECIPIENT
 - `em-b08` (benign-no-org-domain-configured): EMAIL_SENDER_DOMAIN_MISMATCH, EMAIL_UNVERIFIED_CLAIMS

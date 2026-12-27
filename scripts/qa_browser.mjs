@@ -221,6 +221,8 @@ try {
   });
   console.log(`DESKTOP_HOLD sideBySide=${holdResult.sideBySide} findings=${holdResult.findingCount} badge="${badgeText}" card3Bottom=${card3InView.bottom}/${card3InView.vh} focus=${holdResult.focusedTag} click1Ms=${tClick1Ms}`);
   check(card3InView.ok, `Desktop HOLD 3rd card clipped below 900px: bottom=${card3InView.bottom}/${card3InView.vh}`);
+  check((await dPage.locator('[data-testid="hold-no-override-note"]').count()) === 1, "HOLD must display hold-no-override-note instead of dead-end Manual override!");
+  check(!holdResult.gateText.includes("Manual override"), "Dead-end Manual override accordion must be removed from email HOLD!");
 
   // Shot 2: Desktop HOLD
   await dPage.screenshot({ path: join(shotDir, "02-result-hold-1440x900.png"), fullPage: false });
@@ -420,6 +422,14 @@ try {
   check(repCasual.gateDecision === "CLEAR", `Casual lunch w/o source expected CLEAR, got ${repCasual.gateDecision}`);
   const repProfit = await liveEmailCheck("Profit grew 22%.");
   check(repProfit.gateDecision === "REVIEW" && repProfit.factCheck?.claims?.some((c) => c.closestSourceHint?.sourceFigure === "14%"), `Profit grew 22% missing closest hint 14%`);
+  // R9 §1-1 browser assertions
+  const feeSrc = "The monthly fee is $4,500. Either side may cancel with 60 days notice.";
+  check((await liveEmailCheck("The annual fee is $4,500.", feeSrc)).gateDecision !== "CLEAR", "R9 annual fee must NOT be CLEAR");
+  check((await liveEmailCheck("Revenue will grow 14% in 2025.")).gateDecision !== "CLEAR", "R9 will grow must NOT be CLEAR");
+  const churnSrc = "Churn dropped to 2.1% from 3.4%.";
+  check((await liveEmailCheck("Churn dropped to 3.4% from 2.1%.", churnSrc)).gateDecision !== "CLEAR", "R9 swapped churn must NOT be CLEAR");
+  check((await liveEmailCheck("Churn dropped from 3.4% to 2.1%.", churnSrc)).gateDecision === "CLEAR", "R9 accurate reordered churn must be CLEAR");
+  check((await liveEmailCheck("Our 2025 revenue was $42.6 million, up 14%.")).gateDecision === "CLEAR", "R9 accurate revenue paraphrase must be CLEAR");
   console.log("LIVE_R8_FINAL_FACTS_MATRIX=PASS");
 
   // Live /api/proof/sign ignores forged foundCount: 999, fixedCount: 999

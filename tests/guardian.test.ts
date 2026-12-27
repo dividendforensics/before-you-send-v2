@@ -3012,3 +3012,91 @@ test("audit R8-final-security: HOLD execute blocked across workflows, AI failure
     assert.ok(src.includes("getReader()"), `${rel} must use streaming getReader() byte cap`);
   }
 });
+
+test("audit R9-final-rules: residual-word allowlist, reverse source restrictors, from/to/by roles, and whole-phrase money auto-fix", async () => {
+  const { evaluateEmailWithVerification } = await import("../lib/guardian/emailServerCheck.ts");
+  const mk = (body: string, sourceFacts: string) => ({
+    senderEmail: "alex@northwind.example",
+    expectedOrgDomain: "northwind.example",
+    recipients: "team@northwind.example",
+    subject: "Update",
+    body,
+    attachments: "",
+    sourceFacts,
+    spendApproved: false,
+  });
+
+  // §1-1: NONE of these changed-meaning sentences may return CLEAR!
+  const feeSrc = "The monthly fee is $4,500. Either side may cancel with 60 days notice.";
+  for (const body of [
+    "The annual fee is $4,500.",
+    "The quarterly fee is $4,500.",
+    "The fee is $4,500.",
+  ]) {
+    const r = await evaluateEmailWithVerification(mk(body, feeSrc), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+    assert.notEqual(r.gateDecision, "CLEAR", `§1-1 fee case must NOT be CLEAR: "${body}"`);
+  }
+
+  const revSrc = "Revenue grew 14% to $42.6 million in 2025. Subscription revenue made up 31% of the total. Headcount fell 6% to 420.";
+  for (const body of [
+    "Revenue will grow 14% in 2025.",
+    "Revenue could grow 14% in 2025.",
+    "Revenue grew less than 14% in 2025.",
+    "Revenue grew more than 14% in 2025.",
+    "Quarterly revenue grew 14% in 2025.",
+    "Revenue per customer grew 14% in 2025.",
+    "Revenue grew 14% last month.",
+  ]) {
+    const r = await evaluateEmailWithVerification(mk(body, revSrc), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+    assert.notEqual(r.gateDecision, "CLEAR", `§1-1 revenue case must NOT be CLEAR: "${body}"`);
+  }
+
+  const discSrc = "The discount applies to orders over $500.";
+  const discR = await evaluateEmailWithVerification(mk("The discount applies to orders under $500.", discSrc), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.notEqual(discR.gateDecision, "CLEAR", "§1-1 over->under must NOT be CLEAR");
+
+  const churnSrc = "Churn dropped to 2.1% from 3.4%.";
+  for (const body of [
+    "Churn dropped to 3.4% from 2.1%.",
+    "Churn dropped by 2.1%.",
+  ]) {
+    const r = await evaluateEmailWithVerification(mk(body, churnSrc), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+    assert.notEqual(r.gateDecision, "CLEAR", `§1-1 churn role case must NOT be CLEAR: "${body}"`);
+  }
+  const churnOk = await evaluateEmailWithVerification(mk("Churn dropped from 3.4% to 2.1%.", churnSrc), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.equal(churnOk.gateDecision, "CLEAR", `Accurate reordered churn must be CLEAR, got ${churnOk.gateDecision}: ${JSON.stringify(churnOk.findings.map((f) => f.title))}`);
+
+  const priceSrc = "The price dropped to $120 from $90.";
+  const priceR = await evaluateEmailWithVerification(mk("The price dropped to $90 from $120.", priceSrc), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.notEqual(priceR.gateDecision, "CLEAR", "§1-1 price from/to swap must NOT be CLEAR");
+
+  // §1-2: Whole-phrase money auto-fix must NEVER emit corrupted scale strings like "$12000000 billion" or "$900000 million"
+  const bFix = autoFixEmailInput(mk("Revenue was $12 billion in 2025.", "Revenue was $12 million in 2025."));
+  assert.ok(!/\$12000000\s*billion/i.test(bFix.next.body), `Corrupted billion auto-fix: ${bFix.next.body}`);
+  const mFix = autoFixEmailInput(mk("Revenue was $1.2 million in 2025.", "Revenue was $900,000 in 2025."));
+  assert.ok(!/\$900000\s*million/i.test(mFix.next.body), `Corrupted million auto-fix: ${mFix.next.body}`);
+
+  // §1-4 accurate & regressions
+  for (const body of [
+    "Revenue grew 14% to $42.6 million in 2025, and headcount fell 6% to 420.",
+    "Our 2025 revenue was $42.6 million, up 14%.",
+  ]) {
+    const r = await evaluateEmailWithVerification(mk(body, revSrc), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+    assert.equal(r.gateDecision, "CLEAR", `Accurate case must be CLEAR: "${body}" -> ${r.gateDecision}: ${JSON.stringify(r.findings.map((f) => f.title))}`);
+  }
+  for (const body of [
+    "Subscription revenue grew 18% in 2025.",
+    "Subscription revenue grew 14% in 2025.",
+    "Subscription revenue grew 31% in 2025.",
+  ]) {
+    const r = await evaluateEmailWithVerification(mk(body, revSrc), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+    assert.equal(r.gateDecision, "REVIEW", `Regression must be REVIEW: "${body}"`);
+    assert.equal(autoFixEmailInput(mk(body, revSrc)).changed, false);
+  }
+  const nwRep = await evaluateEmailWithVerification(mk("Northwind revenue grew 18% in 2025.", revSrc), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" });
+  assert.equal(nwRep.gateDecision, "HOLD");
+  assert.ok(autoFixEmailInput(mk("Northwind revenue grew 18% in 2025.", revSrc)).next.body.includes("14%"));
+  const demoFx = autoFixEmailInput(DEMO_EMAIL_PRESET);
+  assert.equal((await evaluateEmailWithVerification(demoFx.next, { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" })).gateDecision, "CLEAR");
+  assert.equal((await evaluateEmailWithVerification(mk("Hi team, see you Thursday for lunch.", ""), { nowIso: "2026-12-27T00:00:00Z", allowance: "per_ip" })).gateDecision, "CLEAR");
+});

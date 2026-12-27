@@ -1464,52 +1464,9 @@ export default function GuardianWorkspace() {
                     </button>
                   )}
 
-                  <details className="approve-panel">
-                    <summary className="small" style={{ cursor: "pointer", fontWeight: 700, minHeight: 44, display: "flex", alignItems: "center" }}>
-                      Manual override (acknowledge risks without fixing) &#9662;
-                    </summary>
-                    {blockFindings.map((f) => (
-                      <label key={f.id} className="toggle-row-clean">
-                        <input
-                          type="checkbox"
-                          data-testid={`ack-${f.id}`}
-                          checked={activeAckIds.includes(f.id)}
-                          onChange={(e) => {
-                            const checked = e.target.checked;
-                            clearApprovalOnly("email");
-                            setAckIds((prev) => {
-                              const cur = new Set(prev.email ?? []);
-                              if (checked) cur.add(f.id);
-                              else cur.delete(f.id);
-                              return { ...prev, email: [...cur] };
-                            });
-                          }}
-                        />
-                        <span>I reviewed blocking risk: <strong>{f.title}</strong></span>
-                      </label>
-                    ))}
-                    <label className="toggle-row-clean">
-                      <input
-                        type="checkbox"
-                        data-testid="ack-scope-boundary"
-                        checked={activeScopeAck}
-                        onChange={(e) => {
-                          clearApprovalOnly("email");
-                          setScopeAck((prev) => ({ ...prev, email: e.target.checked }));
-                        }}
-                      />
-                      <span>I understand this check only guards drafts routed here (not external email apps directly).</span>
-                    </label>
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={!canApprove || Boolean(verifiedReceipt)}
-                      data-testid="approve-email"
-                      onClick={() => handleApprove("email")}
-                    >
-                      {verifiedReceipt ? "Receipt issued" : "Approve & issue receipt"}
-                    </button>
-                  </details>
+                  <p className="muted small" style={{ margin: "10px 0 0" }} data-testid="hold-no-override-note">
+                    Fix or remove the blocking issues above before creating a proof link or running a dry-run. (HOLD drafts are blocked on the server with HTTP 403.)
+                  </p>
                 </>
               )}
 

@@ -45,6 +45,23 @@ aws amplifygen3 var set GUARDIAN_PROOF_KEY_ID bys-preview-2026-12 --env preview
 
 ## 3. Preview Deploy Sequence (Bedrock OFF First)
 
+### Step 0 — Mandatory Competition Gate: `aws-amplify` Skill Installation & Real Usage Evidence (P0)
+
+Official Amplify Your Ideas rules require **both** installing the `aws-amplify` skill **and** showing real development/deployment usage evidence — an install-only screenshot is **not** sufficient.
+
+*(Audit on this machine prior to `aws login`: `0` existing `aws-amplify` skill installs/logs found, and `aws` CLI is not yet installed.)*
+
+1. Immediately after owner installs AWS CLI v2 and runs `aws login`, install the official skill:
+   ```powershell
+   aws agent-toolkit add-skill --skill-name aws-amplify
+   ```
+   Restart the coding agent session so the newly installed skill is loaded.
+2. **Actually use the `aws-amplify` skill** for the preview deployment, configuration review, and any deployment fix/iteration (never install it after finishing all work).
+3. Record sanitized real command outputs and agent session evidence (zero secrets, zero personal emails, zero local paths) in `docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md` before final Builder Center submission.
+4. Official guide: https://docs.aws.amazon.com/amplify/latest/userguide/deploy-with-ai-agents.html
+
+### Steps 1–3 — Deploy & Verify
+
 1. Confirm `aws amplifygen3` target app name is **NOT** the preserved v1 app (`before-you-send`).
 2. Deploy `final/judge-flow` to **preview only** (never `--env production`):
    `aws amplifygen3 deploy --logs`
@@ -65,3 +82,4 @@ aws amplifygen3 var set GUARDIAN_PROOF_KEY_ID bys-preview-2026-12 --env preview
   - Pricing & limits: https://docs.aws.amazon.com/amplify/latest/userguide/pricing.md
   - Deploy, secrets & Node 24: https://docs.aws.amazon.com/amplify/latest/userguide/migrate-app.md
   - Config: https://docs.aws.amazon.com/amplify/latest/userguide/build-settings-configuration.md
+  - AI agent skill setup: https://docs.aws.amazon.com/amplify/latest/userguide/deploy-with-ai-agents.html
