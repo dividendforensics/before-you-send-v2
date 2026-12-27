@@ -239,6 +239,7 @@ export function evaluateSubmissionGate(rawInput: SubmissionGateInput, nowOverrid
     input.existingSubmissionIds,
     input.youtubeTitle,
     input.youtubeDescription,
+    input.requiredHashtag,
   ].join("\n");
   const sensHits = detectSensitiveItems(allText);
   let secIdx = 0;
@@ -531,8 +532,23 @@ export function evaluateSubmissionGate(rawInput: SubmissionGateInput, nowOverrid
   }
 
   // 6. Required hashtag check (Unicode-aware boundary + ignores URL anchor fragments like https://example.com/#Tag)
+  const VALID_HASHTAG_RE = /^#?[\p{L}\p{N}_-]{1,64}$/u;
   const rawTag = input.requiredHashtag.trim();
-  if (rawTag) {
+  if (rawTag && (!VALID_HASHTAG_RE.test(rawTag) || detectSensitiveItems(rawTag).length > 0)) {
+    const safeTagEvidence = redactSensitiveText(rawTag).redacted.replace(/[\r\n\t]+/g, " ").slice(0, 80);
+    findings.push({
+      id: "sub-tag-invalid",
+      workflow: "submission",
+      ruleId: "SUBMISSION_INVALID_PARAM",
+      severity: "warn",
+      title: "Invalid or sensitive requiredHashtag — skipped auto-insertion",
+      evidence: `requiredHashtag="${safeTagEvidence}"`,
+      explanation: "Required hashtag must be a single clean token (letters, digits, _, or -, up to 64 chars) without URLs, whitespace, control characters, or secrets.",
+      suggestedFix: "Enter a plain hashtag such as #CityDataJam.",
+      autoFixable: false,
+      fieldPath: "requiredHashtag",
+    });
+  } else if (rawTag) {
     const tag = rawTag.startsWith("#") ? rawTag : `#${rawTag}`;
     const trimmedDesc = fixedDesc.trim();
     const descNoUrls = trimmedDesc.replace(/https?:\/\/\S+/gi, " ");
@@ -645,6 +661,8 @@ export function evaluateSubmissionGate(rawInput: SubmissionGateInput, nowOverrid
     });
   }
 
+  fixedTitle = stripOuidParams(redactSensitiveText(fixedTitle).redacted).cleaned;
+  fixedDesc = stripOuidParams(redactSensitiveText(fixedDesc).redacted).cleaned;
   const fixedPayload = `Title: ${fixedTitle}\n\nDescription:\n${fixedDesc}`;
 
   return {

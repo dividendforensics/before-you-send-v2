@@ -207,6 +207,7 @@ try {
         report: { gateDecision: "CLEAR" },
         approval: {
           workflow: "email",
+          gateDecision: "CLEAR",
           reportInputSha256: rep.inputSha256,
           approvedAt: "2026-12-26T00:00:00Z",
           acknowledgedFindingIds: [],
@@ -222,6 +223,46 @@ try {
   expectStatus = null;
   console.log(`DIRECT_HTTP_EXEC_ATTACK status=${directExec.status} executed=${directExec.body.executed} code=${directExec.body.code}`);
   check(directExec.status === 403 && directExec.body.executed === false && directExec.body.code === "ERR_APPROVAL_TAMPERED", "Direct HTTP forged approval attack was not blocked!");
+
+  // Direct HTTP attack #1b: omitting gateDecision from approval must return 400 and executed=false
+  expectStatus = 400;
+  const missingDecisionExec = await dPage.evaluate(async () => {
+    const baseEmail = {
+      senderEmail: "dev@northwind.example",
+      expectedOrgDomain: "northwind.example",
+      recipients: "team@northwind.example",
+      subject: "Report",
+      body: "Clean summary.",
+      attachments: "summary.pdf",
+      sourceFacts: "",
+      spendApproved: false,
+    };
+    const r = await fetch("/api/guardian", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ workflow: "email", payload: baseEmail }) });
+    const rep = await r.json();
+    const res = await fetch("/api/guardian/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        workflow: "email",
+        payload: baseEmail,
+        checkToken: rep.checkToken,
+        approval: {
+          workflow: "email",
+          reportInputSha256: rep.inputSha256,
+          approvedAt: new Date().toISOString(),
+          acknowledgedFindingIds: [],
+          appliedAutoFix: false,
+          reviewerNote: "",
+          scopeBoundaryAck: true,
+          receiptSha256: "0".repeat(64),
+        },
+      }),
+    });
+    return { status: res.status, body: await res.json() };
+  });
+  expectStatus = null;
+  console.log(`DIRECT_HTTP_MISSING_GATEDECISION status=${missingDecisionExec.status} executed=${missingDecisionExec.body.executed}`);
+  check(missingDecisionExec.status === 400 && missingDecisionExec.body.executed === false, "Missing gateDecision was not rejected with HTTP 400!");
 
   // Direct HTTP attack #2: self-computed valid receiptSha256 but MISSING server HMAC checkToken
   expectStatus = 403;
@@ -446,7 +487,7 @@ try {
   check(histAfterClear.includes("Saved Local Audit Receipts (0)"), "History did not stay empty after clear + reload!");
 
   console.log(`DESKTOP_ERRORS unexpectedConsole=${consoleErrors.length} expectedSecurityDenies=${expectedSecurityConsoleLogs.length} page=${pageErrors.length}`);
-  check(expectedSecurityConsoleLogs.length === 3, `Expected 3 server deny logs (409,403,403), got ${expectedSecurityConsoleLogs.length}`);
+  check(expectedSecurityConsoleLogs.length === 4, `Expected 4 server deny logs (409,403,400,403), got ${expectedSecurityConsoleLogs.length}`);
   check(consoleErrors.length === 0, `Desktop unexpected console errors: ${consoleErrors.join(" | ")}`);
   check(pageErrors.length === 0, `Desktop page errors: ${pageErrors.join(" | ")}`);
   await dCtx.close();

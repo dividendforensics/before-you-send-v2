@@ -60,7 +60,7 @@ export interface ExecutionResult {
 
 export interface ApprovalRecord {
   workflow: GuardianWorkflow;
-  gateDecision?: GateDecision;
+  gateDecision: GateDecision;
   reportInputSha256: string;
   approvedAt: string;
   acknowledgedFindingIds: string[];

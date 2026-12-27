@@ -91,11 +91,64 @@ function isValidPort(p: string): boolean {
   return Number.isInteger(n) && n >= 1 && n <= 65535;
 }
 
+function parseIpv6Hextets(ip: string): number[] | null {
+  let working = ip.toLowerCase();
+  const lastColon = working.lastIndexOf(":");
+  if (working.includes(".") && lastColon !== -1) {
+    const tail = working.slice(lastColon + 1);
+    if (isIP(tail) !== 4) return null;
+    const octets = tail.split(".").map(Number);
+    const h6 = ((octets[0] << 8) | octets[1]).toString(16);
+    const h7 = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${h6}:${h7}`;
+  }
+  const halves = working.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const parts = [...left, ...Array<string>(missing).fill("0"), ...right];
+  if (parts.length !== 8) return null;
+  const nums: number[] = [];
+  for (const p of parts) {
+    if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+    nums.push(parseInt(p, 16));
+  }
+  return nums;
+}
+
 function canonicalizeIp(ip: string): string {
-  const lower = ip.toLowerCase();
-  const mapped = lower.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
-  if (mapped && isIP(mapped[1]) === 4) return mapped[1];
-  return lower;
+  if (isIP(ip) === 4) return ip;
+  const h = parseIpv6Hextets(ip);
+  if (!h) return ip.toLowerCase();
+  // Canonicalize IPv4-mapped IPv6 (both dotted and hex forms) to dotted IPv4.
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff) {
+    return `${h[6] >> 8}.${h[6] & 0xff}.${h[7] >> 8}.${h[7] & 0xff}`;
+  }
+  // RFC 5952: compress the longest run of >= 2 zero hextets (earliest wins on tie).
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i += 1) {
+    if (h[i] === 0) {
+      if (curStart === -1) curStart = i;
+      curLen += 1;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  const hex = h.map((n) => n.toString(16));
+  if (bestLen < 2) return hex.join(":");
+  const before = hex.slice(0, bestStart).join(":");
+  const after = hex.slice(bestStart + bestLen).join(":");
+  return `${before}::${after}`;
 }
 
 function normalizeClientIp(raw: string | null | undefined): string {

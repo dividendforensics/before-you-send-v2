@@ -5,7 +5,7 @@
 // Do NOT re-export from lib/guardian/index.ts (keeps node:crypto strictly out of the client bundle).
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import type { ApprovalErrorCode, GuardianWorkflow } from "./types.ts";
+import type { ApprovalErrorCode, GateDecision, GuardianWorkflow } from "./types.ts";
 
 const DEFAULT_TTL_MS = 15 * 60 * 1000;
 const MAX_TTL_MS = 60 * 60 * 1000;
@@ -25,6 +25,7 @@ function maxUsedJti(): number {
 interface TokenPayload {
   w: GuardianWorkflow;
   h: string;
+  d?: GateDecision;
   jti: string;
   iat: number;
   exp: number;
@@ -101,6 +102,7 @@ export function issueServerCheckToken(
   inputSha256: string,
   nowMs: number = Date.now(),
   ttlMs: number = DEFAULT_TTL_MS,
+  gateDecision?: GateDecision,
 ): string {
   if (!Number.isFinite(nowMs) || !Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) {
     throw new RangeError("Invalid server checkToken timestamp or TTL.");
@@ -108,6 +110,7 @@ export function issueServerCheckToken(
   const payload: TokenPayload = {
     w: workflow,
     h: inputSha256,
+    ...(gateDecision !== undefined ? { d: gateDecision } : {}),
     jti: randomBytes(16).toString("base64url"),
     iat: nowMs,
     exp: nowMs + ttlMs,
@@ -127,6 +130,7 @@ export type ServerTokenVerifyResult =
         | "ERR_APPROVAL_EXPIRED"
         | "ERR_INPUT_MUTATED"
         | "ERR_WORKFLOW_MISMATCH"
+        | "ERR_APPROVAL_TAMPERED"
         | "ERR_TOKEN_REPLAYED"
         | "ERR_TOKEN_STORE_SATURATED"
       >;
@@ -139,6 +143,7 @@ export function verifyServerCheckToken(
   workflow: GuardianWorkflow,
   inputSha256: string,
   nowMs: number = Date.now(),
+  expectedGateDecision?: GateDecision,
 ): ServerTokenVerifyResult {
   if (typeof token !== "string" || !token.includes(".")) {
     return {
@@ -189,7 +194,8 @@ export function verifyServerCheckToken(
     typeof parsed.iat !== "number" ||
     !Number.isFinite(parsed.iat) ||
     typeof parsed.exp !== "number" ||
-    !Number.isFinite(parsed.exp)
+    !Number.isFinite(parsed.exp) ||
+    (parsed.d !== undefined && parsed.d !== "HOLD" && parsed.d !== "REVIEW" && parsed.d !== "CLEAR")
   ) {
     return {
       ok: false,
@@ -228,6 +234,14 @@ export function verifyServerCheckToken(
     };
   }
 
+  if (expectedGateDecision !== undefined && parsed.d !== undefined && parsed.d !== expectedGateDecision) {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: `Server checkToken gateDecision (${parsed.d}) does not match fresh gateDecision (${expectedGateDecision}). Re-run the safety check.`,
+    };
+  }
+
   return { ok: true, payload: parsed };
 }
 
@@ -237,8 +251,9 @@ export function consumeServerCheckToken(
   workflow: GuardianWorkflow,
   inputSha256: string,
   nowMs: number = Date.now(),
+  expectedGateDecision?: GateDecision,
 ): ServerTokenVerifyResult {
-  const res = verifyServerCheckToken(token, workflow, inputSha256, nowMs);
+  const res = verifyServerCheckToken(token, workflow, inputSha256, nowMs, expectedGateDecision);
   if (!res.ok) return res;
   const used = getUsedJtiMap();
   pruneUsedJti(used, nowMs);

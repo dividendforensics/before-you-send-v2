@@ -163,9 +163,17 @@ export function verifyApproval(
     };
   }
 
+  if (approval.gateDecision !== "HOLD" && approval.gateDecision !== "REVIEW" && approval.gateDecision !== "CLEAR") {
+    return {
+      ok: false,
+      code: "ERR_APPROVAL_TAMPERED",
+      message: "Approval record is missing a valid gateDecision.",
+    };
+  }
+
   const expectedBase = {
     workflow: approval.workflow,
-    ...(approval.gateDecision !== undefined ? { gateDecision: approval.gateDecision } : {}),
+    gateDecision: approval.gateDecision,
     reportInputSha256: approval.reportInputSha256,
     approvedAt: approval.approvedAt,
     acknowledgedFindingIds: canonicalAckIds,
@@ -236,7 +244,7 @@ export function verifyApproval(
     };
   }
 
-  if (approval.gateDecision !== undefined && approval.gateDecision !== report.gateDecision) {
+  if (approval.gateDecision !== report.gateDecision) {
     return {
       ok: false,
       code: "ERR_APPROVAL_TAMPERED",

@@ -134,7 +134,7 @@ export async function POST(req: NextRequest) {
         : workflow === "share"
           ? evaluateShareGate(payload, serverNowIso)
           : evaluateSubmissionGate(payload, serverNowIso);
-    const checkToken = issueServerCheckToken(workflow, report.inputSha256);
+    const checkToken = issueServerCheckToken(workflow, report.inputSha256, Date.now(), undefined, report.gateDecision);
     return NextResponse.json({ ...report, checkToken }, { status: 200, headers: NO_STORE_HEADERS });
   } catch (err) {
     if (err instanceof ServerSecretUnconfiguredError) {

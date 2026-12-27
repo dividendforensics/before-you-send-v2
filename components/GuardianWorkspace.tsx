@@ -11,6 +11,7 @@ import {
   canonicalStringify,
   computeLineDiff,
   createApproval,
+  detectSensitiveItems,
   emptyPersistedGuardianState,
   normalizeEmailInput,
   normalizeShareInput,
@@ -315,7 +316,8 @@ export default function GuardianWorkspace() {
       let nextTitle = sanitize(submission.youtubeTitle);
       let nextDesc = sanitize(submission.youtubeDescription);
       const rawTag = submission.requiredHashtag.trim();
-      if (rawTag) {
+      const validHashtagRe = /^#?[\p{L}\p{N}_-]{1,64}$/u;
+      if (rawTag && validHashtagRe.test(rawTag) && detectSensitiveItems(rawTag).length === 0) {
         const tag = rawTag.startsWith("#") ? rawTag : `#${rawTag}`;
         const trimmed = nextDesc.trim();
         const descNoUrls = trimmed.replace(/https?:\/\/\S+/gi, " ");
@@ -329,6 +331,8 @@ export default function GuardianWorkspace() {
           nextDesc = `${tag}\n${stripped}`;
         }
       }
+      nextTitle = sanitize(nextTitle);
+      nextDesc = sanitize(nextDesc);
       const changed = nextTitle !== submission.youtubeTitle || nextDesc !== submission.youtubeDescription;
       if (!changed) {
         flash("No additional auto-fixable changes remaining.");

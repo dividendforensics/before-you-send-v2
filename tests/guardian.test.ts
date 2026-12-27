@@ -2121,7 +2121,7 @@ test("audit R6-P1-E & P1-F: SG parent port/direction (443 REVIEW, 22/all-proto H
     assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "203.0.113.10:54321" } })), "203.0.113.10");
     assert.equal(
       clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "2001:0db8:0000:0000:0000:0000:0000:0001:54321" } })),
-      "2001:0db8:0000:0000:0000:0000:0000:0001",
+      "2001:db8::1",
     );
     assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "::ffff:192.0.2.1" } })), "192.0.2.1");
     assert.equal(clientIp(new Request("http://x", { headers: { "cloudfront-viewer-address": "garbage", "x-forwarded-for": "198.51.100.7" } })), "198.51.100.7");
@@ -2271,4 +2271,111 @@ test("audit R6-RT: hostile red-team regressions (nextPageToken collision, non-ar
   const execSrc = readFileSync(new URL("../app/api/guardian/execute/route.ts", import.meta.url), "utf8");
   assert.ok(routeSrc.includes('ct.split(";")[0].trim() !== "application/json"') && routeSrc.includes("fatal: true"));
   assert.ok(execSrc.includes('ct.split(";")[0].trim() !== "application/json"') && execSrc.includes("fatal: true"));
+});
+
+test("audit R7-dot: requiredHashtag secret re-masking, mandatory gateDecision approval binding, and RFC 5952 IPv6 rate-limit canonicalization", async () => {
+  // P0-A: requiredHashtag containing synthetic API key MUST HOLD and never leak raw key into redactedOrFixedPayload or findings.
+  const synthKey = ["sk", "demo", "notreal00112233445566"].join("-");
+  const baseSub = {
+    competitionName: "Demo Jam",
+    competitionId: "demo-jam-2027",
+    existingSubmissions: "",
+    existingSubmissionIds: "",
+    maxEntriesPerPerson: 1,
+    nowIso: "2027-01-01T00:00:00Z",
+    buildWindowStartIso: "2027-01-01T00:00:00Z",
+    deadlineIso: "2027-06-15T00:00:00Z",
+    preKickoffCodeRule: "allowed" as const,
+    candidateCommitCountBeforeKickoff: 0,
+    youtubeTitle: "Safe Demo",
+    youtubeDescription: "Walkthrough of safety checks.",
+    requiredHashtag: synthKey,
+    hashtagAtStart: true,
+    videoDurationSec: 90,
+    maxVideoSec: 180,
+    freeCreditExpiryIso: "",
+    judgingEndIso: "",
+    hasLicense: true,
+  };
+  const keyTagRep = evaluateSubmissionGate(baseSub, "2027-01-01T00:00:00Z");
+  assert.equal(keyTagRep.gateDecision, "HOLD", "P0-A: synthetic key in requiredHashtag must HOLD");
+  assert.ok(keyTagRep.findings.some((f) => f.ruleId === "SUBMISSION_SECRET_OR_PII"), "P0-A: must emit SUBMISSION_SECRET_OR_PII");
+  assert.ok(!keyTagRep.redactedOrFixedPayload.includes(synthKey), "P0-A: raw synthetic key must NEVER appear in redactedOrFixedPayload");
+  for (const f of keyTagRep.findings) {
+    assert.ok(!f.title.includes(synthKey) && !f.evidence.includes(synthKey), "P0-A: raw synthetic key must NEVER appear in findings");
+  }
+  for (const badTag of ["#tag\nline", "https://evil.test/#tag"]) {
+    const badRep = evaluateSubmissionGate({ ...baseSub, requiredHashtag: badTag }, "2027-01-01T00:00:00Z");
+    assert.ok(badRep.findings.some((f) => f.ruleId === "SUBMISSION_INVALID_PARAM"), `P0-A: malformed hashtag ${JSON.stringify(badTag)} must flag SUBMISSION_INVALID_PARAM`);
+    assert.ok(!badRep.redactedOrFixedPayload.includes(badTag), `P0-A: malformed hashtag ${JSON.stringify(badTag)} must NOT be injected into redactedOrFixedPayload`);
+  }
+
+  // P1-B: ApprovalRecord omitting gateDecision MUST be rejected even with recomputed receiptSha256 and valid HMAC token.
+  const futureSub = { ...baseSub, nowIso: "", requiredHashtag: "#DemoJam", youtubeDescription: "#DemoJam clean walkthrough.", deadlineIso: "2027-06-15T00:00:00Z" };
+  const clearRep = evaluateSubmissionGate(futureSub, "2027-06-13T23:55:00Z");
+  assert.equal(clearRep.gateDecision, "CLEAR");
+  const baseNoDecision = {
+    acknowledgedFindingIds: [] as string[],
+    appliedAutoFix: false,
+    approvedAt: "2027-06-13T23:55:00Z",
+    reportInputSha256: clearRep.inputSha256,
+    reviewerNote: "",
+    scopeBoundaryAck: true,
+    workflow: "submission" as const,
+  };
+  const { canonicalStringify } = await import("../lib/guardian/sha256.ts");
+  const forgedSha = sha256Hex(canonicalStringify(baseNoDecision));
+  const legacyApproval = { ...baseNoDecision, receiptSha256: forgedSha } as unknown as ApprovalRecord;
+  const legacyVerify = verifyApproval(clearRep, legacyApproval);
+  assert.equal(legacyVerify.ok, false, "P1-B: omitting gateDecision must fail verifyApproval");
+  if (!legacyVerify.ok) assert.equal(legacyVerify.code, "ERR_APPROVAL_TAMPERED");
+
+  const { issueServerCheckToken, consumeServerCheckToken, _resetUsedJtiForTests } = await import("../lib/guardian/serverToken.ts");
+  _resetUsedJtiForTests();
+  const clearMs = Date.parse("2027-06-13T23:55:00Z");
+  const reviewMs = Date.parse("2027-06-14T00:05:00Z"); // <24h -> REVIEW
+  const tokClear = issueServerCheckToken("submission", clearRep.inputSha256, clearMs, 15 * 60 * 1000, "CLEAR");
+  let sinkCalls = 0;
+  const execBlocked = executeWithGuard(
+    { workflow: "submission", payload: futureSub },
+    legacyApproval,
+    () => {
+      sinkCalls += 1;
+      return "should-not-run";
+    },
+    "2027-06-14T00:05:00Z",
+    {
+      enforceExpiry: true,
+      nowMs: reviewMs,
+      verifyToken: (rep) => consumeServerCheckToken(tokClear, "submission", rep.inputSha256, reviewMs, rep.gateDecision),
+    },
+  );
+  assert.equal(execBlocked.httpStatus, 403, "P1-B: legacy approval without gateDecision must return 403");
+  assert.equal(execBlocked.result.executed, false);
+  assert.equal(sinkCalls, 0, "P1-B: sink must NEVER run");
+
+  const tokCheck = consumeServerCheckToken(tokClear, "submission", clearRep.inputSha256, reviewMs, "REVIEW");
+  assert.equal(tokCheck.ok, false, "P1-B: CLEAR serverToken must be rejected when fresh gateDecision becomes REVIEW");
+
+  // P1-C: RFC 5952 IPv6 canonicalization + hex IPv4-mapped canonicalization + single-bucket rate limiting.
+  const { clientIp, allowGuardian, _resetGuardianRateLimitForTests } = await import("../lib/rate-limit.ts");
+  for (const raw of ["2001:db8::1", "2001:0db8:0:0:0:0:0:1", "2001:0DB8::0001", "[2001:0db8:0:0:0:0:0:1]:54321"]) {
+    assert.equal(clientIp(new Request("http://x", { headers: { "x-forwarded-for": raw } })), "2001:db8::1", `P1-C: ${raw}`);
+  }
+  for (const raw of ["::ffff:192.0.2.1", "::ffff:c000:0201", "0:0:0:0:0:ffff:c000:0201", "192.0.2.1"]) {
+    assert.equal(clientIp(new Request("http://x", { headers: { "x-forwarded-for": raw } })), "192.0.2.1", `P1-C: ${raw}`);
+  }
+  const prevLimit = process.env.GUARDIAN_RATE_LIMIT_PER_IP;
+  process.env.GUARDIAN_RATE_LIMIT_PER_IP = "1";
+  _resetGuardianRateLimitForTests();
+  try {
+    const ipA = clientIp(new Request("http://x", { headers: { "x-forwarded-for": "2001:db8::1" } }));
+    const ipB = clientIp(new Request("http://x", { headers: { "x-forwarded-for": "2001:0db8:0:0:0:0:0:1" } }));
+    assert.equal(allowGuardian(`guardian:${ipA}`).allowed, true, "P1-C: first request allowed");
+    assert.equal(allowGuardian(`guardian:${ipB}`).allowed, false, "P1-C: expanded IPv6 must share the exact same bucket");
+  } finally {
+    _resetGuardianRateLimitForTests();
+    if (prevLimit === undefined) delete process.env.GUARDIAN_RATE_LIMIT_PER_IP;
+    else process.env.GUARDIAN_RATE_LIMIT_PER_IP = prevLimit;
+  }
 });

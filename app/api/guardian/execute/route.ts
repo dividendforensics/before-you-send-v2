@@ -48,7 +48,7 @@ const SubmissionSchema = z.object({
 
 const ApprovalSchema = z.object({
   workflow: z.enum(["email", "share", "submission"]),
-  gateDecision: z.enum(["HOLD", "REVIEW", "CLEAR"]).optional(),
+  gateDecision: z.enum(["HOLD", "REVIEW", "CLEAR"]),
   reportInputSha256: z.string().length(64),
   approvedAt: z.string().max(64),
   acknowledgedFindingIds: z.array(z.string().max(120)).max(200),
@@ -154,7 +154,8 @@ export async function POST(req: NextRequest) {
       {
         enforceExpiry: true,
         nowMs: serverNowMs,
-        verifyToken: (report) => consumeServerCheckToken(parsed.data.checkToken, reqObj.workflow, report.inputSha256, serverNowMs),
+        verifyToken: (report) =>
+          consumeServerCheckToken(parsed.data.checkToken, reqObj.workflow, report.inputSha256, serverNowMs, report.gateDecision),
       },
     );
 
