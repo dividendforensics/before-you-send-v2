@@ -158,3 +158,22 @@
   - Runtime logs: startup lines only; 0 email bodies, 0 secrets, 0 personal data.
 - **CloudWatch Bedrock R13 window (`10:45Z` onward):** **`8`** invocations, **`14,453`** input / **`670`** output tokens (estimated **`~$0.006`**; well under `30`-call cap).
 - **Mobile CSS CI fix:** Tightened `@media (max-width: 720px)` padding slightly in `app/globals.css` after Ubuntu CI `browser-qa` reported `Mobile 07 Ready CTA outside 844px fold: bottom=847/844` (`3px` Linux font delta on `d6680de`). No logic or verdict changed.
+
+## 8. `main` Merge (`653783d`) & `production` Deployment (`xsnej447pi`)
+
+- **`main` merge & CI:** Fast-forwarded `main` to `653783d3a3226d98a05865d80e2c3fab5f8b01ae`; Ubuntu CI run `52099307267` passed 3/3 jobs (`verify-and-build (22)`, `verify-and-build (24)`, `browser-qa`).
+- **Dedicated pinned production Bedrock integration (`v1` `checker_ai` untouched):**
+  - `aws amplifygen3 integration connect bedrock --name bys_v2_prod_ai --app before-you-send-v2 -e production --arn arn:aws:bedrock:ap-southeast-2:****REDACTED****:inference-profile/global.amazon.nova-2-lite-v1:0 --region ap-southeast-2`
+  - Separate fresh `production` secrets piped via stdin (never printed/stored): `GUARDIAN_SERVER_SECRET` (`--secret`), `GUARDIAN_PROOF_PRIVATE_KEY` (`--secret`, Ed25519 PKCS#8 DER base64url), `GUARDIAN_PROOF_KEY_ID=bys-v2-prod-2026-12`, `RATE_LIMIT_PER_IP=120`, `RATE_LIMIT_TOTAL=300`.
+- **Production deploy (`ap-southeast-2`):**
+  - `DeploymentID`: `xsnej447pi` (`Built in 25s`, `Deployed in 10s`, `38s` total)
+  - Live URL: `https://before-you-send-v2.amplify.app` (HTTP `200` after `1s`; `/api/status` → `ai: true`, `model: "global.amazon.nova-2-lite-v1:0"`).
+- **Production smoke verification (`PROD_SMOKE_EXIT=0`):**
+  - 3-click hero flow: `PASS` (`cErr=0`, `pErr=0`).
+  - Fresh incognito `/proof#v2`: `Unchanged=true`, `Changed=true`, `Invalid=true`, `noMeta=true`, `isV2=true`.
+  - `r9_10`: **`HOLD`** (`rules+bedrock`, `3` calls).
+  - R13 repro (`Subject: Launch is on Tuesday`): **`CLEAR`** (`rules+bedrock`, `checked=1`, `notCheckedLen=3`).
+  - Preserved v1 liveness: `https://before-you-send.amplify.app/` HTTP `200` (`7,993` bytes).
+  - Runtime logs: startup lines only; 0 email bodies, 0 secrets, 0 personal data.
+- **CloudWatch Bedrock production window (`11:13Z` onward, smoke + demo video capture):** **`18`** invocations, **`32,816`** input / **`1,666`** output tokens (estimated **`~$0.014`**). Remaining account credits (`freetier`): **`$137.39 USD`** (`PAID`, `ACTIVE`).
+- **Narrated demo MP4:** `1920x1080`, `30fps`, `h264+aac`, **`120.43s`** (`2:00.4`, `< 180s`), `max_volume=-5.7 dB`, `mean_volume=-23.8 dB`, spoken competition name included (`AWS Amplify your Ideas Competition`).

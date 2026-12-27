@@ -1,6 +1,6 @@
 # Building Before You Send 2.0 on AWS Amplify Gen 3: Stopping AI Send Accidents Before They Leave Your Draft
 
-*(Draft article for AWS Builder Center — 500+ words. Replace `<LIVE_URL>` and `<YOUTUBE_URL>` only after owner-approved preview/production deployment and upload.)*
+*(Draft article for AWS Builder Center — 500+ words. Replace `<YOUTUBE_URL>` only after uploading `before-you-send-v2-demo-1080p.mp4` to YouTube as Public.)*
 
 ## Ten Seconds Before an Expensive Mistake
 
@@ -61,12 +61,12 @@ Catching wrong emails comes first: when the app is unsure about a paraphrase or 
 
 ## Links & License
 
-- **Official `aws-amplify` Skill Usage Evidence (completed on preview):** Installed `aws agent-toolkit add-skill --skill-name aws-amplify` (v3) and actively used it across five isolated `before-you-send-v2` preview deployments (`ap-southeast-2`, Bedrock OFF → ON `Nova 2 Lite` → R11 `yklm8xy0la` → R12 `hcsixbvj1j` → `120/300` cap `rlgbqojrxr`). Sanitized CLI logs and exact CloudWatch token/cost telemetry (`~$0.45–$0.49` total across Dec 27 R10+R11+R12) are recorded in [docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md](https://github.com/dividendforensics/before-you-send-v2/blob/final/judge-flow/docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md). *(Raw preview subdomain is intentionally redacted in public docs.)*
-- **Single-Entry & Bedrock Parity Policy:** Official rules allow **1 entry per person** (deadline: `January 15, 2027, 11:59 p.m. PT` / `2027-01-16 16:59 KST`). Do not publish v2 as a separate second entry. Production deploy, `main` merge, and updating the live v1 entry remain pending owner approval.
+- **Official `aws-amplify` Skill Usage Evidence:** Installed `aws agent-toolkit add-skill --skill-name aws-amplify` (v3) and actively used it across six isolated `before-you-send-v2` preview deployments plus `production` (`ap-southeast-2`, Deploy `xsnej447pi`, `bys_v2_prod_ai` pinned to `global.amazon.nova-2-lite-v1:0`). Sanitized CLI logs and exact CloudWatch telemetry are recorded in [docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md](https://github.com/dividendforensics/before-you-send-v2/blob/main/docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md). *(Raw preview subdomain is intentionally redacted in public docs.)*
+- **Single-Entry Policy:** Official rules allow **1 entry per person** (deadline: `January 15, 2027, 11:59 p.m. PT` / `2027-01-16 16:59 KST`). Update the existing `Before You Send` entry (`3Nb98LORdMNyQGafwJ0x1Jg6BXS`) rather than creating a second entry; preserved v1 remains untouched until updated.
 - Repository (MIT License): https://github.com/dividendforensics/before-you-send-v2
 - Preserved v1 Baseline Tag: `v1.0-aws-baseline` (https://github.com/dividendforensics/before-you-send)
-- Live Amplify Preview URL: `https://preview-<redacted>--before-you-send-v2.amplify.app` *(redacted in public docs)* / Production URL: `<PRODUCTION_URL>` *(pending owner approval)*
-- Demo Video (`< 2m35s`): `<YOUTUBE_URL>`
+- Live Production URL (AWS Amplify Gen 3, Bedrock `Nova 2 Lite`): https://before-you-send-v2.amplify.app
+- Demo Video (`2:00.4`, `1920x1080`, spoken competition name included): `<YOUTUBE_URL>` *(pending YouTube upload)*
 
 ### YouTube Description Template (0 angle brackets)
 
