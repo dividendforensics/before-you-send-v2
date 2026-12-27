@@ -107,3 +107,38 @@
   - Amplify `before-you-send-v2` `ComputeCpuTime` (Dec 27 cumulative): **`7,699 ms`** (`~0.00214 vCPU-hours` of monthly `5 vCPU-hours` shared pool; `ComputeInvocations = 106`).
   - Build wall time across all 3 preview deploys: `19s + 11s + 15s = 45s` (`~0.0125` wall-hours, far below monthly `5 vCPU-hours` cap).
   - Remaining account credits (`freetier`): **`$137.39 USD`** (`PAID`, `ACTIVE`).
+
+## 6. R12 Patch (`696c46f`), Deploy #4 (`hcsixbvj1j`), Blind 30-Case Eval & `120/300` Limit Apply (`rlgbqojrxr`)
+
+- **Frozen code commit:** `696c46f57a6e0043e916e1db9abe982efcddb63e` (`final/judge-flow`, exact `BYS_v2_R12.patch` touching only `lib/guardian/emailServerCheck.ts` and `tests/guardian.test.ts`; Ubuntu CI run `52093111833` passed 3/3 jobs: `verify-and-build (22)`, `verify-and-build (24)`, `browser-qa`).
+- **Pre-patch failing-first proof:** `73 pass, 1 fail` (`"All staff get the stipend."` returned `checkedClaims=1` instead of `2` on `eee9fe9`). Post-patch: `tsc --noEmit` exit `0`, `74/74` pass, hygiene `0`, 100-case eval unchanged (`TP=47 TN=49 FP=1 FN=3 HOLD=48 REVIEW=22 CLEAR=30`, `FPR 2.0%`, `FNR 6.0%`), `build_manifest` `119` files `0` mismatches, `qa_browser.mjs` PASS.
+- **Deploy #4 (`hcsixbvj1j`, Bedrock ON, eval caps `380/380`):** `Built in 10s`, `Deployed in 10s`, `22s` total, HTTP `200` after `1s`.
+- **R12 blind 30-case evaluation (`r12_blind_eval_30.json`: 15 wrong `2–5` sentences + 15 right `1–5` sentences incl. 7 `synonym_negation`; authored after freeze by code-blind subagent, zero tuning):**
+
+| Metric | R12 Target | Bedrock OFF (`rules`) | Bedrock ON (`global.amazon.nova-2-lite-v1:0`) |
+| --- | --- | ---: | ---: |
+| Wrong cases returning `CLEAR` (out of 15) | `0–1 / 15` | **`0`** (`HOLD=3, REVIEW=12`) | **`0`** (`HOLD=14, REVIEW=1`) — MET |
+| Right cases returning `HOLD` (out of 15) | `0–1 / 15` | `7` (`r12_16/18/19/20/21/22/29`) | **`2`** (`r12_20`, `r12_22`) — **1 above target** |
+| Non-greeting/non-question skipped returning `CLEAR` | `0` | **`0`** | **`0`** — MET |
+| Right cases returning `CLEAR` (report only) | *(no target)* | `0` (`REVIEW=8`) | **`3`** (`r12_23`, `r12_24`, `r12_28`; `REVIEW=10`) |
+| Multi-sentence (`>= 2`) latency median / max | `<= 4s / <= 8s` | — | **`2,285 ms` / `3,494 ms`** — MET |
+| All 30 cases latency median / max | — | — | `2,180 ms` / `3,494 ms` (`timedOut=0, aiFailed=1 [r12_15 partial, HOLD], limited=0`) |
+| Cumulative reported `bedrockCalls` (repro + `r9_10` + 30 cases) | `< 300` | `0` | `199` |
+
+- **Live checks on Deploy #4:**
+  - Mixed weekday repro (`Revenue grew 14% to $42.6 million in 2025. The kickoff meeting is on Tuesday. The warehouse closes on Saturday.` vs Thursday/Sunday): **`HOLD`** (`rules+bedrock`, `checkedClaims=3/3`, `supported=1`, `contradicted=2`, `8` calls, `3,247 ms`).
+  - `r9_10`: **`HOLD`** (`rules+bedrock`, `3` calls, `2,723 ms`, `EMAIL_SOURCE_FACT_CONTRADICTION`).
+  - Deploy #1 `/proof#v2` link opened against Deploy #4: **`Unchanged`**.
+  - 3-click hero flow: **`PASS`** (`consoleErrors=0`, `pageErrors=0`).
+  - Runtime logs: startup lines + 1 transient `AI_NoObjectGeneratedError` on `r12_15` (`10:16:03.492Z`); 0 email bodies, 0 secrets, 0 personal data.
+- **Preview rate-limit reduction & Deploy #5 (`rlgbqojrxr`, Bedrock ON kept):**
+  - `aws amplifygen3 var set RATE_LIMIT_PER_IP 120 --app before-you-send-v2 -e preview --region ap-southeast-2`
+  - `aws amplifygen3 var set RATE_LIMIT_TOTAL 300 --app before-you-send-v2 -e preview --region ap-southeast-2`
+  - Verified via `var list --all`: `RATE_LIMIT_PER_IP=120`, `RATE_LIMIT_TOTAL=300`, `BEDROCK_MODEL_ID=global.amazon.nova-2-lite-v1:0`, `BEDROCK_REGION=ap-southeast-2`.
+  - Redeployed per `references/core-var.md` (`DeploymentID: rlgbqojrxr`, `Built in 12s`, HTTP `200` after `1s`); `/api/status` returned `ai: true`, `model: "global.amazon.nova-2-lite-v1:0"`. Preserved v1 returned HTTP `200` (`7,993` bytes).
+  - *Caveat:* `TRUST_CLOUDFRONT_VIEWER_ADDRESS` remains unset (`0`), so per-IP limiting counts rotating CloudFront edge PoP IPs rather than individual end-user IPs.
+- **Exact CloudWatch telemetry (`ap-southeast-2`, Dec 27, 2026):**
+  - Bedrock R12 window (`10:14Z` onward): **`201`** invocations, **`359,221`** input tokens, **`18,055`** output tokens (estimated **`~$0.15–$0.17`**, well under `$0.50` cap).
+  - Bedrock total Dec 27 (R10 + R11 + R12 combined): **`575`** invocations, **`1,036,202`** input tokens, **`54,810`** output tokens (estimated **`~$0.45–$0.49`**).
+  - Build wall time across all 5 preview deploys: `19s + 11s + 15s + 10s + 12s = 67s` (well below monthly `5 vCPU-hours` pool; prior Dec 27 `ComputeCpuTime` before Deploy #4/#5 read `7,699 ms` / `106` invocations; latest `Period=86400` query right after Deploy #5 returned empty pending metric flush).
+  - Remaining account credits (`freetier`): **`$137.39 USD`** (`PAID`, `ACTIVE`).
