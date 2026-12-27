@@ -28,7 +28,7 @@
   - `aws amplifygen3 deploy --app before-you-send-v2 -e preview --logs --region ap-southeast-2`
   - `DeploymentID`: `781n2udfnu`
   - Result: `Built in 19s`, `Deployed in 10s`, `Deployment succeeded! (31s)`
-  - Preview URL (HTTP `200` after `2s`): `https://preview-r6n5--before-you-send-v2.amplify.app`
+  - Preview URL (HTTP `200` after `2s`, raw subdomain redacted to avoid unsolicited bot traffic/cost): `https://preview-<redacted>--before-you-send-v2.amplify.app`
   - Live OFF verification: 3-click Chromium flow PASS (`loadMs=1839`, `consoleError=0`, `pageError=0`), incognito `/proof#v2` (`Unchanged` / `Changed` / `Invalid` all PASS), HTTP guards (`403 ERR_HOLD_EXECUTION_BLOCKED`, `403 ERR_PROOF_HOLD_BLOCKED`, `415`, `400`, `413`, `Cache-Control: no-store`).
   - Runtime logs (`aws amplifygen3 logs get --app before-you-send-v2 -e preview --since 20m --region ap-southeast-2`): only Next.js startup lines; 0 email bodies, 0 secrets, 0 personal data.
 
@@ -57,9 +57,53 @@
 
 - **Verified Bedrock catch:** `r9_10` (`$1,800 per seat` vs flat annual fee) moved from `CLEAR` (OFF) → **`HOLD`** (`rules+bedrock`, `2,313 ms`, `EMAIL_SOURCE_FACT_CONTRADICTION`).
 - **Remaining un-tuned gap (honest note):** `r9_02`, `r9_06`, `r9_17`, and `r10_10` remained `CLEAR` with `mode=rules` even when Bedrock was ON because deterministic claim extraction extracted `0` claims from those sentences, so Bedrock was never invoked for them.
-- **Deliberate Bedrock error fail-safe check:** Calling `evaluateEmailWithVerification` with an invalid model ID produced `aiFailed: true`, `mode: "partial"`, `EMAIL_AI_CHECK_INCOMPLETE`, and `gateDecision: "REVIEW"` (never `CLEAR`).
+- **Deliberate Bedrock error fail-safe check (direct function call, NOT live preview URL):** Calling `evaluateEmailWithVerification` directly with an invalid model ID (`invalid.nonexistent.nova-model-v0`) produced `aiFailed: true`, `mode: "partial"`, `EMAIL_AI_CHECK_INCOMPLETE`, and `gateDecision: "REVIEW"` (never `CLEAR`).
+- **R10 live rate-limit note:** Across `18 + 15 = 33` live requests on a single preview Lambda instance, `allowAi()` did not trip because `TRUST_CLOUDFRONT_VIEWER_ADDRESS` remained unset (`0`), so `clientIp()` used the rightmost `X-Forwarded-For` CloudFront edge PoP IP, which rotates per request.
 - **Preserved v1 liveness check:** `https://before-you-send.amplify.app/` returned HTTP `200` (`7,993` bytes).
-- **Shared monthly compute telemetry (`AWS/AmplifyGen3 ComputeCpuTime`, `ap-southeast-2`, Dec 2026):**
+- **Shared monthly compute telemetry (`AWS/AmplifyGen3 ComputeCpuTime`, `ap-southeast-2`, Dec 2026, after Deploy #2):**
   - `before-you-send` (v1 runtime, Dec 17–27): `72,588 ms` (`~0.0202 vCPU-hours`)
-  - `before-you-send-v2` (runtime, Dec 27): `2,441 ms` (`~0.0007 vCPU-hours`, `46` invocations)
-  - Build wall time across both v2 preview deploys: `19s + 11s = 30s` (estimated well below `0.1 vCPU-hours`; majority of monthly `5 vCPU-hours` shared pool remains, resetting Jan 1, 2027).
+  - `before-you-send-v2` (runtime, Dec 27 after Deploy #2): `2,441 ms` (`~0.0007 vCPU-hours`, `46` invocations)
+  - Build wall time across first two v2 preview deploys: `19s + 11s = 30s` (estimated well below `0.1 vCPU-hours`; majority of monthly `5 vCPU-hours` shared pool remains, resetting Jan 1, 2027).
+
+## 5. R11 Deploy #3 (`yklm8xy0la`, Bedrock ON) & Un-tuned Blind 40-Case Evaluation
+
+- **Frozen code commit:** `1ddae839a1291e95763661d3b3da1c60b84e69ef` (`final/judge-flow`, zero code edits after freeze; Ubuntu CI run `52090168086` passed 3/3 jobs: `verify-and-build (22)`, `verify-and-build (24)`, `browser-qa`).
+- **R11 architectural changes:**
+  - Source-backed emails (`>= 20` chars) evaluate all non-greeting/non-boilerplate body sentences rather than silently skipping `< 25`-char or non-numeric sentences; `0` checked sentences emits `EMAIL_NO_CLAIMS_CHECKED` (`REVIEW`, never `CLEAR`).
+  - Verified AI consensus (`supported` + exact quote + code checks + passed `audit`, with no hard rule mismatch); AI-only contradictions require `audit` confirmation for `HOLD`, else `REVIEW`.
+  - Concurrency pool = `4` preserving body order, whole-request `8s` `AbortController` timeout (`EMAIL_AI_CHECK_INCOMPLETE` `REVIEW`).
+  - `allowAi()` counts **actual Bedrock model calls** (repo defaults `60/10m` per IP, `300/10m` total; temporary preview eval caps `RATE_LIMIT_PER_IP=380`, `RATE_LIMIT_TOTAL=380`).
+  - 10-minute per-instance signed `checkToken` reuse (`0` Bedrock calls on unchanged re-check; fast deterministic `HOLD` pre-gate always runs first).
+- **Deploy #3 (`Bedrock ON`, `ap-southeast-2`):**
+  - `DeploymentID`: `yklm8xy0la` (`Built in 15s`, `Deployed in 8.3s`, `25s` total, HTTP `200` after `1s`).
+  - Preview URL remains redacted (`https://preview-<redacted>--before-you-send-v2.amplify.app`); `production` remains undeployed (`-`).
+- **Un-tuned blind 40-case evaluation (`r11_blind_eval_40.json`: 10 wrong single, 10 wrong multi 4–8 sentences, 10 right single, 10 right multi 4–8 sentences; authored after freeze by code-blind subagent, zero early stop, zero post-hoc tuning):**
+
+| Metric | R11 Target | Bedrock OFF (`rules`) | Bedrock ON (`global.amazon.nova-2-lite-v1:0`) |
+| --- | --- | ---: | ---: |
+| Wrong cases returning `CLEAR` (out of 20) | `0–1 / 20` | **`0`** (`HOLD=1, REVIEW=19`) | **`0`** (`HOLD=14, REVIEW=6`) — MET |
+| `0`-checked sentences returning `CLEAR` (out of 40) | `0` | **`0`** | **`0`** — MET |
+| Right cases returning `CLEAR` (out of 20) | `>= 14 / 20` | `0` (`REVIEW=17, HOLD=3`) | **`6`** (`REVIEW=11, HOLD=3`) — **MISSED** |
+| Right cases returning `HOLD` (out of 20) | `0–1 / 20` | `3` (`r11_32`, `r11_34`, `r11_37`) | **`3`** (`r11_32`, `r11_34`, `r11_37`) — **MISSED** |
+| Multi-sentence (4–8 sentences) latency median / max | `<= 4s / <= 8s` | — | **`3,534 ms` / `5,085 ms`** — MET |
+| All 40 cases latency median / max | — | — | `2,747 ms` / `5,085 ms` (`timedOut=0, aiFailed=0, limited=0`) |
+| Cumulative reported `bedrockCalls` (eval + `r9_10` + cache) | `<= 400` | `0` | `277` |
+
+- **Honest root-cause findings (no post-hoc tuning applied):**
+  - **`r11_32`, `r11_34`, `r11_37` (right `HOLD` in both OFF and ON, Bedrock `contradictedCount=0`):** Deterministic `polarityClash` fired `block:EMAIL_SOURCE_FACT_CONTRADICTION` on synonymous negation/exception phrasing (`"remain ineligible"` vs `"are not reimbursable"` in `r11_32`; `"do not apply"` vs `"override"` in `r11_34`; `"unless written non-renewal"` vs `"without written opt-out"` in `r11_37`, plus `EMAIL_UNAPPROVED_SPEND_COMMITMENT` warning on `"Auto-renewal"`).
+  - **`r11_04`, `r11_10`, `r11_24` (`0/0` checked, `REVIEW`, `EMAIL_NO_CLAIMS_CHECKED`):** `CASUAL_PLAN_RE` in `lib/guardian/emailServerCheck.ts` matched `"saturday"`, `"tuesday"`, and `"dinner"` without matching `FACTUAL_BUSINESS_TERM_RE`, so `isSourceBackedNonClaim` skipped them; the R11 safety net caught all 3 as `REVIEW` (never `CLEAR`).
+  - **Representative `rightREVIEW` cases (`r11_22`, `r11_26`, `r11_29`, `r11_31`):** `r11_22` tripped `hardRuleMismatch: true`; `r11_26`/`r11_29`/`r11_31` stayed `unverified` (`hardRuleMismatch: false` or `unknown`), leaving `EMAIL_UNVERIFIED_CLAIMS` (`REVIEW`).
+- **Live preview verification checks (Deploy #3):**
+  - `r9_10` re-confirmed **`HOLD`** (`rules+bedrock`, `3` calls, `3,134 ms`, `EMAIL_SOURCE_FACT_CONTRADICTION`).
+  - 3-sentence repro email (`Backups run every month. Free shipping applies to all orders. Customers can cancel any time.`) returned **`Review before you send`** (not green, `Rules + Amazon Bedrock`, `Checked 3 of 3 statements against your source`, `4,962 ms`).
+  - 3-click hero flow: **`PASS`** (`Checked 1 of 1 statement against your source`, `consoleErrors=0`, `pageErrors=0`).
+  - Cross-deploy `/proof#v2` persistence: Deploy #1 proof link still verified **`Unchanged`** against Deploy #3.
+  - Signed `checkToken` cache: 1st request `CLEAR` (`2` calls, `2,224 ms`) → 2nd identical request `CLEAR` (**`0` calls**, `cachedFromToken: true`, `176 ms`).
+  - Preserved v1 liveness: `https://before-you-send.amplify.app/` returned HTTP `200` (`7,993` bytes).
+  - Runtime logs: only Next.js startup lines; 0 email bodies, 0 secrets, 0 personal data.
+- **Exact CloudWatch telemetry (`ap-southeast-2`, Dec 27, 2026):**
+  - Bedrock R11 window (`09:50Z` onward): **`290`** invocations, **`524,473`** input tokens, **`27,970`** output tokens (estimated **`~$0.23–$0.25`** at Nova 2 Lite rates `$0.30–$0.33/1M` input, `$2.50–$2.75/1M` output).
+  - Bedrock total Dec 27 (R10 + R11 combined): **`372`** invocations, **`673,514`** input tokens, **`36,618`** output tokens (estimated **`~$0.29–$0.32`**).
+  - Amplify `before-you-send-v2` `ComputeCpuTime` (Dec 27 cumulative): **`7,699 ms`** (`~0.00214 vCPU-hours` of monthly `5 vCPU-hours` shared pool; `ComputeInvocations = 106`).
+  - Build wall time across all 3 preview deploys: `19s + 11s + 15s = 45s` (`~0.0125` wall-hours, far below monthly `5 vCPU-hours` cap).
+  - Remaining account credits (`freetier`): **`$137.39 USD`** (`PAID`, `ACTIVE`).

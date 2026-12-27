@@ -22,7 +22,7 @@ When an outbound draft carries a wrong number or secret, latency and silent fall
 
 - **Strict single-source server verdict (`lib/guardian/emailServerCheck.ts` + `lib/guardian/factMatch.ts`):** Clients never override verdicts. A tiny residual-word allowlist flags added wording (`annual`, `quarterly`, `will`, `could`, `less than`, `per customer`), dropped source restrictors (`monthly`, `excluding`, `only`), and swapped `from`/`to`/`by` roles to **Needs your eyes** rather than returning silent `CLEAR`.
 - **Whole-phrase safe auto-fix:** Substitutes a figure only when metric, qualifiers, relation, direction, unit, year, and role match one source sentence cleanly — refusing to invent `Subscription revenue grew 31%` from a `31%` revenue share, or to corrupt `$12 billion` into `$12000000 billion`.
-- **Honest fail-safe Amazon Bedrock hybrid:** Optional Bedrock integration (`BEDROCK_REGION` + `BEDROCK_MODEL_ID` via Amplify Gen 3) runs only when configured and inside its isolated quota (`allowAi()`). If an enabled AI call fails or hits its limit, the draft is routed to **Needs your eyes** (`EMAIL_AI_CHECK_INCOMPLETE`), never silently passed as `CLEAR`.
+- **Honest fail-safe Amazon Bedrock hybrid:** Optional Bedrock integration (`BEDROCK_REGION` + `BEDROCK_MODEL_ID` via Amplify Gen 3, pinned to `global.amazon.nova-2-lite-v1:0` in preview) runs only when configured and inside its isolated per-actual-call quota (`allowAi()`, repo defaults `60/10m` per IP and `300/10m` total). Unchanged re-checks reuse a 10-minute per-instance signed `checkToken` (`0` Bedrock calls). When a source (`>= 20` chars) is pasted, every non-greeting/non-boilerplate body sentence is checked (emitting `EMAIL_NO_CLAIMS_CHECKED` `REVIEW` if `0` were checked), calls run with concurrency `4` under an `8s` whole-request timeout, and any failure or timeout routes to **Needs your eyes** (`EMAIL_AI_CHECK_INCOMPLETE`), never silent `CLEAR`.
 - **Server-enforced `HOLD` block & honest Ed25519 v2 proofs:** Both `/api/proof/sign` and `/api/guardian/execute` reject `HOLD` drafts with `HTTP 403 ERR_HOLD_EXECUTION_BLOCKED`. `/proof#v2...` commits via a JSON-array SHA-256 hash (eliminating delimiter collisions), omits untrusted client-supplied `foundCount`/`fixedCount`, and never renders `"signature verified"` in browsers without WebCrypto Ed25519 support.
 
 ## Three "Aha" Bugs That Hardened the App
@@ -31,14 +31,16 @@ When an outbound draft carries a wrong number or secret, latency and silent fall
 2. **The `STOPWORDS` Meaning-Inversion Bug:** Ignoring words like `annual`, `will`, `under`, or `monthly` allowed `"The annual fee is $4,500"` to pass against `"The monthly fee is $4,500"`. Flipping from a broad stopword list to a tiny neutral allowlist plus reverse restrictor checks closed that entire class of errors.
 3. **The Base64url Trailing-Bits Tamper Surprise:** Flipping the last character of an 86-character base64url Ed25519 signature left unused padding bits unchanged. Our browser QA caught that immediately and now flips a non-padding signature byte in incognito verification on Ubuntu Chromium CI.
 
-## Honest Verification & Known Limits (Rules Frozen at R9)
+## Honest Verification & Known Limits (Rules Frozen at R11)
 
 | Evaluation / Gate | Measured Result | Transparency Note |
 | --- | --- | --- |
-| Automated unit, PoC & fuzz tests (`scripts/verify_v2.mjs`) | **72/72 pass**, 0 fail, 0 skip | Hygiene scan: 0 secrets, 0 personal emails, 0 local paths, 0 hype |
+| Automated unit, PoC & fuzz tests (`scripts/verify_v2.mjs`) | **73/73 pass**, 0 fail, 0 skip | Hygiene scan: 0 secrets, 0 personal emails, 0 local paths, 0 hype |
 | Frozen 100-case eval (seen during dev, real server path, Bedrock OFF) | `TP=47 TN=49 FP=1 FN=3` (`FPR 2.0%`, `FNR 6.0%`; **`HOLD=48 REVIEW=22 CLEAR=30`**) | All 3 FNs returned `REVIEW` (0 risky `CLEAR`); 19 benign `REVIEW` listed in `eval/GUARDIAN_EVAL_RESULTS.md` |
 | R8 independent 20-case holdout (now seen) | `exact=9/20`, `caughtNotClear=17/17`, `autoFixSafe=20/20` | Prior unseen set; no risky unseen email returned `CLEAR` |
-| R9 independent 30-case unseen holdout (20 wrong + 10 right, un-tuned) | Wrong 20: `HOLD=1 / REVIEW=15 / CLEAR=4` · Right 10: `CLEAR=5 / REVIEW=4 / HOLD=1` | Disclosed verbatim without tuning; non-numeric cadence/policy rewrites (`r9_02/06/17`) & `$1,800 per seat` (`r9_10`) show why optional Bedrock semantic review matters |
+| R9 independent 30-case unseen holdout (20 wrong + 10 right, un-tuned) | Wrong 20: `HOLD=1 / REVIEW=15 / CLEAR=4` · Right 10: `CLEAR=5 / REVIEW=4 / HOLD=1` | Disclosed verbatim without tuning; non-numeric cadence/policy rewrites (`r9_02/06/17`) & `$1,800 per seat` (`r9_10`) motivated Bedrock semantic review |
+| R10 preview 24-case eval (`Nova 2 Lite`, un-tuned) | OFF: wrong `CLEAR=5/14`, right `CLEAR=1/10` · ON: wrong `CLEAR=4/14` (`HOLD=8, REVIEW=2`), right **`CLEAR=1 / REVIEW=7 / HOLD=2`** | `r9_10` moved `CLEAR → HOLD`; `r10_13` & `r10_17` right `HOLD`s came from bare noun-phrase subject & whole-sentence parenthetical `polarityClash` (fixed in R11); 4 wrong `CLEAR`s occurred because 0 claims were extracted |
+| **R11 blind 40-case eval (frozen at `1ddae83`, un-tuned; 20 wrong + 20 right)** | OFF: wrong `CLEAR=0/20` (`HOLD=1, REVIEW=19`), right `CLEAR=0/20` (`REVIEW=17, HOLD=3`) · **ON (`Nova 2 Lite`)**: wrong **`CLEAR=0/20`** (`HOLD=14, REVIEW=6`), `zeroCheckedCLEAR=0/40`, right **`CLEAR=6/20`** (`REVIEW=11, HOLD=3`) | Multi-sentence (4–8 sentences) latency: **`3,534 ms` median / `5,085 ms` max** (`timedOut=0, aiFailed=0`). **Missed targets disclosed honestly:** `rightCLEAR=6/20` (below `>=14/20`) and `rightHOLD=3/20` (`r11_32`, `r11_34`, `r11_37`: deterministic `polarityClash` on synonymous negation/exception phrasing even while Bedrock had `contradictedCount=0`). `r11_04/10/24` matched `CASUAL_PLAN_RE` (`saturday`/`tuesday`/`dinner`) and safely returned `REVIEW` (`EMAIL_NO_CLAIMS_CHECKED`, `0/0` checked) |
 | Node 22 / Node 24 + Ubuntu Chromium CI | `verify-and-build (22)` + `verify-and-build (24)` + `browser-qa` **pass** | Real browser checks for 3-click flow, v2 proof incognito/NBSP/tamper, `403`/`409`/`413`/`429`, mobile `390px` & `320px` |
 
 **Explicit scope boundaries:**
@@ -55,11 +57,11 @@ When an outbound draft carries a wrong number or secret, latency and silent fall
 
 ## Links & License
 
-- `[PENDING OWNER DEPLOY]` **Official `aws-amplify` Skill Usage Evidence:** Prior to submission, install `aws agent-toolkit add-skill --skill-name aws-amplify` after `aws login`, actively use it for the Amplify Gen 3 preview deployment and verification, and paste sanitized real usage logs here (`docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md`). *(Not yet completed on **this PC only**; live v1 was already deployed using the `aws-amplify` skill in AWS CloudShell, and a fresh v2 skill usage record is still required.)*
-- **Single-Entry & Bedrock Parity Policy:** Official rules allow **1 entry per person** (deadline: `January 15, 2027, 11:59 p.m. PT` / `2027-01-16 16:59 KST`). Do not publish v2 as a separate second entry, and verify preview **Bedrock ON** parity (**Amazon Nova 2 Lite**, matching live v1) before deciding whether to update the v1 entry.
+- **Official `aws-amplify` Skill Usage Evidence (completed on preview):** Installed `aws agent-toolkit add-skill --skill-name aws-amplify` (v3) and actively used it across three isolated `before-you-send-v2` preview deployments (`ap-southeast-2`, Bedrock OFF → ON `Nova 2 Lite` → R11 `yklm8xy0la`). Sanitized CLI logs, exact CloudWatch token/cost telemetry (`~$0.29–$0.32` total across Dec 27 R10+R11), and preview checks are recorded in [docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md](https://github.com/dividendforensics/before-you-send-v2/blob/final/judge-flow/docs/AWS_AMPLIFY_SKILL_USAGE_LOG.md). *(Raw preview subdomain is intentionally redacted in public docs.)*
+- **Single-Entry & Bedrock Parity Policy:** Official rules allow **1 entry per person** (deadline: `January 15, 2027, 11:59 p.m. PT` / `2027-01-16 16:59 KST`). Do not publish v2 as a separate second entry. Production deploy, `main` merge, and updating the live v1 entry remain pending owner approval.
 - Repository (MIT License): https://github.com/dividendforensics/before-you-send-v2
 - Preserved v1 Baseline Tag: `v1.0-aws-baseline` (https://github.com/dividendforensics/before-you-send)
-- Live Amplify Preview URL: `<LIVE_URL>` *(pending owner deploy)*
+- Live Amplify Preview URL: `https://preview-<redacted>--before-you-send-v2.amplify.app` *(redacted in public docs)* / Production URL: `<PRODUCTION_URL>` *(pending owner approval)*
 - Demo Video (`< 2m35s`): `<YOUTUBE_URL>`
 
 ### YouTube Description Template (0 angle brackets)
