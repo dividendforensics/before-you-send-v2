@@ -1,3 +1,15 @@
+# Local review branch
+
+This snapshot is for offline evaluation of the deterministic checks. The server
+cannot instantiate an AI model or a Bedrock guardrail. Model and guardrail
+environment variables do not enable them. Remote evaluation via BYS_URL is
+refused. Use synthetic data and run npm test with dependencies already installed.
+A missing AI score means that check was not run. It is not evidence of safety.
+
+The project description below documents the competition version. Its deployment
+and live-service instructions do not apply to this branch. No production site,
+billing setting or competition submission has been changed by this patch.
+
 # Before You Send 2.0 — Personal AI Pre-Action Safety Brake
 
 Check outbound emails, Google Drive sharing permissions & billing cliffs, contest unique IDs/deadlines, and AI factual claims **before** you send, share, or submit.

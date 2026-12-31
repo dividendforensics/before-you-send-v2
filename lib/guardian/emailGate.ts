@@ -1,7 +1,7 @@
 // Deterministic Pre-Send Email Gate ($0 offline engine).
 // Reuses v1's splitOffline + verifyOffline for Quote-Locked numerical/factual checks against sourceFacts.
 
-import { splitOffline, splitSentences, verifyOffline } from "../claims.ts";
+import { financialReview, splitOffline, splitSentences, verifyOffline } from "../claims.ts";
 import { canonicalStringify, sha256Hex } from "./sha256.ts";
 import {
   analyzeSenderField,
@@ -165,7 +165,7 @@ export function autoFixEmailInput(input: EmailGateInput): { next: EmailGateInput
 
     for (const c of candidates) {
       const res = verifyOffline(c.text, safeSource);
-      if (res.verdict !== "contradicted") continue;
+      if (res.verdict !== "contradicted" || financialReview(c.text, safeSource)) continue;
       const strictFix = safeAutoFixContradictedSentence(c.text, safeSource);
       if (!strictFix) continue;
       const safeFix = stripOuidParams(redactSensitiveText(strictFix).redacted).cleaned;
@@ -176,7 +176,7 @@ export function autoFixEmailInput(input: EmailGateInput): { next: EmailGateInput
 
     if (nextSubject.trim().length >= 25 || /[\d"“'‘]/.test(nextSubject)) {
       const sRes = verifyOffline(nextSubject, safeSource);
-      if (sRes.verdict === "contradicted") {
+      if (sRes.verdict === "contradicted" && !financialReview(nextSubject, safeSource)) {
         const strictFix = safeAutoFixContradictedSentence(nextSubject, safeSource);
         if (strictFix) {
           nextSubject = stripOuidParams(redactSensitiveText(stripHeaderCrlf(strictFix)).redacted).cleaned;
@@ -488,6 +488,8 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
       let evidenceQuote = res.quote || c.text;
       let explanation = res.explanation;
 
+      let downgradedMismatchReason = "";
+      let downgradedMismatchQuote = "";
       if (!isHardNonFigure) {
         const subClauses = splitCompoundClauses(c.text);
         const evals = subClauses.map((sc) => evaluateClauseAgainstSource(sc, safeSource));
@@ -499,18 +501,81 @@ export function evaluateEmailGate(rawInput: EmailGateInput, nowIso?: string): Gu
             evidenceQuote = contra.quote || evidenceQuote;
             explanation = contra.reason || explanation;
           } else {
-            // Do NOT hard-contradict relation/qualifier/subject mismatches (e.g. share 31% vs growth 18% or Profit vs Revenue).
+            // Do NOT hard-contradict relation/qualifier/subject mismatches, but never silently CLEAR a contradicted verdict!
+            const mismatchEv = evals.find((ev) => ev.status === "mismatch");
+            if (isContradicted && mismatchEv) {
+              downgradedMismatchReason = mismatchEv.reason || explanation;
+              downgradedMismatchQuote = mismatchEv.quote || evidenceQuote;
+            }
             isContradicted = false;
           }
         }
       }
 
+      const financial = financialReview(c.text, safeSource);
+      if (financial?.verdict === "not_found") {
+        findings.push({
+          id: "em-accounting-" + (++factIdx),
+          workflow: "email",
+          ruleId: "EMAIL_FINANCIAL_CONTEXT_UNVERIFIED",
+          severity: "warn",
+          title: "Review the reported result against its source",
+          evidence: "Reporting context could not be established.",
+          explanation: "An amount alone cannot identify the reporting entity, period, metric or profit/loss direction.",
+          suggestedFix: "Check the entity, reporting period, unit and polarity manually.",
+          autoFixable: false,
+          fieldPath: c.target,
+        });
+        continue;
+      }
+      if (!isContradicted && downgradedMismatchReason) {
+        factIdx += 1;
+        const safeQuote = stripOuidParams(redactSensitiveText(downgradedMismatchQuote || res.quote || c.text).redacted).cleaned;
+        const safeExplanation = stripOuidParams(redactSensitiveText(downgradedMismatchReason).redacted).cleaned;
+        findings.push({
+          id: `em-context-${factIdx}`,
+          workflow: "email",
+          ruleId: "EMAIL_SOURCE_FACT_UNVERIFIED",
+          severity: "warn",
+          title: "Email claim differs from source context — manual review required",
+          evidence: safeQuote,
+          explanation: safeExplanation,
+          suggestedFix: "Verify the entity, period, metric, and wording manually against the source.",
+          autoFixable: false,
+          fieldPath: c.target,
+        });
+        continue;
+      }
+      if (!isContradicted && res.verdict === "not_found" && res.quote) {
+        const isHardContextUnverified =
+          /cannot confirm that the named speaker said|is not in the same evidence|isn't in the source|do not appear together in the same source (?:sentence|clause)|reporting period in the claim does not match|differ in certainty or forecast\/hedged wording|source doesn't say|does not establish this property or attribution|financial metric in the claim does not match|source contains conflicting figures or statements|reporting frequency or rate cadence in the claim does not match|bound, inequality, or range qualifier in the claim does not match|cites a starting value from a transition or range|describes a correction, revision, or restatement|attributes this figure to multiple or combined entities/i.test(
+            res.explanation,
+          );
+        if (isHardContextUnverified) {
+          factIdx += 1;
+          const safeQuote = stripOuidParams(redactSensitiveText(res.quote).redacted).cleaned;
+          const safeExplanation = stripOuidParams(redactSensitiveText(res.explanation).redacted).cleaned;
+          findings.push({
+            id: `em-context-${factIdx}`,
+            workflow: "email",
+            ruleId: "EMAIL_SOURCE_FACT_UNVERIFIED",
+            severity: "warn",
+            title: "Email claim context could not be confirmed against the source",
+            evidence: safeQuote,
+            explanation: safeExplanation,
+            suggestedFix: "Verify the entity, speaker, reporting period, metric, or hedged wording manually against the source.",
+            autoFixable: false,
+            fieldPath: c.target,
+          });
+          continue;
+        }
+      }
       if (isContradicted) {
         factIdx += 1;
         const safeQuote = stripOuidParams(redactSensitiveText(evidenceQuote).redacted).cleaned;
         const safeClaimText = stripOuidParams(redactSensitiveText(c.text).redacted).cleaned;
         const safeExplanation = stripOuidParams(redactSensitiveText(explanation).redacted).cleaned;
-        const strictFix = safeAutoFixContradictedSentence(c.text, safeSource);
+        const strictFix = financial ? "" : safeAutoFixContradictedSentence(c.text, safeSource);
         const safeFix = strictFix ? stripOuidParams(redactSensitiveText(strictFix).redacted).cleaned : "";
         findings.push({
           id: `em-fact-${factIdx}`,

@@ -7,7 +7,7 @@
 //   2) Per-figure `from` / `to` / `by` role binding and level-vs-delta separation.
 //   3) Whole-phrase currency/scale replacement so "$12 billion" -> "$12 million" never corrupts units.
 
-import { figuresIn, normalize, splitSentences, type Figure } from "../claims.ts";
+import { financialReview, figuresIn, normalize, splitSentences, type Figure } from "../claims.ts";
 
 export type FigureRelation = "change_rate" | "share" | "amount" | "level" | "unknown";
 export type FigureDirection = "up" | "down" | "steady" | "unknown";
@@ -212,10 +212,12 @@ export function formatFigureForDisplay(fig: Figure): string {
   const num = Number(fig.value);
   if (fig.unit === "%") return `${fig.value}%`;
   if (CURRENCY_UNITS.has(fig.unit)) {
-    if (Number.isFinite(num) && num >= 1e9) return `${fig.unit}${(num / 1e9).toString().replace(/\.0$/, "")} billion`;
-    if (Number.isFinite(num) && num >= 1e6) return `${fig.unit}${(num / 1e6).toString().replace(/\.0$/, "")} million`;
-    if (Number.isFinite(num) && num >= 1e3) return `${fig.unit}${num.toLocaleString("en-US")}`;
-    return `${fig.unit}${fig.value}`;
+    const sign = num < 0 ? "-" : "";
+    const magnitude = Math.abs(num);
+    if (Number.isFinite(num) && magnitude >= 1e9) return `${sign}${fig.unit}${(magnitude / 1e9).toString().replace(/\.0$/, "")} billion`;
+    if (Number.isFinite(num) && magnitude >= 1e6) return `${sign}${fig.unit}${(magnitude / 1e6).toString().replace(/\.0$/, "")} million`;
+    if (Number.isFinite(num) && magnitude >= 1e3) return `${sign}${fig.unit}${magnitude.toLocaleString("en-US")}`;
+    return `${sign}${fig.unit}${fig.value.replace(/^-/, "")}`;
   }
   if (fig.unit) return `${fig.value} ${fig.unit}`;
   return fig.value;
@@ -241,6 +243,8 @@ export function extractStructuredFigures(clause: string): StructuredFigure[] {
 function contentWordsOf(rawClause: string, dropOrg = ""): string[] {
   return normalize(rawClause)
     .replace(/[$€£¥₩%]/g, " ")
+    .replace(/\d[\d,]*(?:\.\d+)?\s*(?:조|억|만|천)?\s*(?:원|달러|유로|분기|월|일|년)(?:은|는|이|가|을|를|의|이다|이었다|입니다|에|에서|으로|로)?/g, " ")
+    .replace(/\b(?:first|second|third|fourth)[ -]quarter\b|\bq[1-4]\b/gi, " ")
     .replace(/\b\d[\d,]*(?:\.\d+)?\b/g, " ")
     .replace(/[^a-z가-힣\s-]/g, " ")
     .split(/\s+/)
@@ -378,6 +382,9 @@ export interface ClauseMatchResult {
  * - Never equates share% with growth%, 2024 with 2025, `from` with `to`, `by` with `to`, or ignores extra/missing modifiers.
  */
 export function evaluateClauseAgainstSource(rawClause: string, safeSource: string): ClauseMatchResult {
+  const review = financialReview(rawClause, safeSource);
+  const profitLoss = review?.quote;
+  if (profitLoss) return { status: "contradicted", quote: profitLoss, reason: "The identical reported monetary quantity and context have conflicting profit/loss polarity." };
   const sourceSentences = splitSentences(safeSource);
   if (sourceSentences.length === 0) return { status: "unknown", quote: "" };
 
@@ -527,6 +534,7 @@ export function evaluateClauseAgainstSource(rawClause: string, safeSource: strin
     };
   }
 
+  if (review?.verdict === "not_found") return { status: "mismatch", quote: review.quote, reason: "Review the reporting entity, metric, period and polarity.", hardRuleMismatch: true };
   return { status: "supported", quote: best.sen };
 }
 
@@ -608,7 +616,7 @@ export function safeAutoFixContradictedSentence(sentence: string, safeSource: st
     }
 
     const fig = missingFigs[0];
-    if (fig.relation === "unknown") {
+    if (fig.relation === "unknown" || fig.unit === "quarter" || fig.unit === "month" || fig.unit === "year" || fig.unit === "day" || fig.unit === "week") {
       out += part;
       continue;
     }
@@ -624,6 +632,10 @@ export function safeAutoFixContradictedSentence(sentence: string, safeSource: st
     }
 
     const cand = swaps[0];
+    if (Number(fig.value) < 0 || Number(cand.value) < 0) {
+      out += part;
+      continue;
+    }
     const rep = replaceWholeFigurePhrase(part, fig, cand);
     if (rep.replaced) {
       out += rep.text;

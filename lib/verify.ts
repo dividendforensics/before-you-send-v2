@@ -2,7 +2,7 @@
 import { generateText, Output } from "ai";
 import { z } from "zod";
 import { aiModel } from "./ai.ts";
-import { figuresInSource, normalize, quoteAppears, unitClash, verifyOffline } from "./claims.ts";
+import { financialReview, figuresInSource, normalize, quoteAppears, unitClash, verifyOffline } from "./claims.ts";
 import { accountFigures, changeKindClash, misattributed, percentPointClash, recompute, superlativeClash, wordShares } from "./figurecheck.ts";
 import { groundingConfigured, groundingScore, groundingThreshold } from "./grounding.ts";
 import { record } from "./health.ts";
@@ -195,10 +195,10 @@ export async function verifyClaim(
     return "ok";
   };
 
-  if (allowance === "ok" && groundingConfigured()) calls.guardrail = 1;
-
-  // Independent signals that never depend on the AI judge.
+  // Unresolved financial scope or conflicting polarity must not be overruled by a model.
   const rules = verifyOffline(claim, excerpt);
+  if (financialReview(claim, excerpt)) return { ...rules, calls };
+  if (allowance === "ok" && groundingConfigured()) calls.guardrail = 1;
   const figures = figuresInSource(claim, excerpt);
   const threshold = groundingThreshold();
   const groundingPromise =

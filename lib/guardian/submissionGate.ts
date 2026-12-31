@@ -43,8 +43,8 @@ function decisionOf(findings: Finding[]): GateDecision {
   return "CLEAR";
 }
 
-function splitList(raw: string, preserveCommas = false): string[] {
-  const sep = preserveCommas ? /[\n;]+/ : /[\n,;]+/;
+function splitList(raw: string): string[] {
+  const sep = /[\n,;]+/;
   return raw
     .split(sep)
     .map((s) => s.trim())
@@ -59,37 +59,50 @@ function normalizeCompId(raw: string): string {
   let s = stripZeroWidth(raw)
     .trim()
     .replace(/^["'<(\s]+|[>"'.,;)\s]+$/g, "");
+
+  // URLs have case-insensitive hosts but potentially case-sensitive path and ID
+  // query values. Parse before decoding so %3A and ":" compare equally without
+  // turning encoded "&" into a new query parameter.
+  const looksLikeUrl = /^(?:https?:)?\/\//i.test(s) ||
+    /^(?:[^/?#\s.]+\.)+[^/?#\s.:]+(?::\d+)?(?:[/?#]|$)/.test(s);
+  if (looksLikeUrl) {
+    try {
+      const u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s.replace(/^\/\//, "")}`);
+      const host = u.hostname.toLowerCase().replace(/^(?:www|m|mobile)\./, "");
+      const port = u.port && !["80", "443"].includes(u.port) ? `:${u.port}` : "";
+      const cleanedPath = u.pathname
+        .replace(/%[\da-f]{2}/gi, (esc) => {
+          const c = String.fromCharCode(parseInt(esc.slice(1), 16));
+          return /[a-z0-9._~-]/i.test(c) ? c : esc.toUpperCase();
+        })
+        .replace(/\/+/g, "/")
+        .replace(/\/+$/, "");
+      // Canonicalize only recognized Devpost child routes. Slugs such as
+      // "rules" and "projects" may themselves be valid competition IDs.
+      const devpost = host === "devpost.com" || host.endsWith(".devpost.com");
+      const event = host === "devpost.com"
+        ? cleanedPath.match(/^\/hackathons?\/[^/]+(?=\/|$)/)?.[0]
+        : devpost ? "" : undefined;
+      const section = /^(?:\/(?:submissions|project-gallery|projects|entries|teams)(?:\/.*)?|\/(?:overview|rules|resources|details|prizes|discussions|updates|schedule))$/;
+      const path = event !== undefined && section.test(cleanedPath.slice(event.length))
+        ? event
+        : devpost ? cleanedPath : cleanedPath.replace(/\/(?:overview|rules|resources|submissions|project-gallery|projects|details|prizes|discussions|updates|schedule)$/i, "");
+      const idParams = [...u.searchParams]
+        .filter(([k]) => /^(?:id|competition|event|hack|slug)$/i.test(k))
+        .map(([k, v]) => [k.toLowerCase(), v] as [string, string])
+        .sort(([ak, av], [bk, bv]) => ak === bk ? av < bv ? -1 : av > bv ? 1 : 0 : ak < bk ? -1 : 1);
+      const query = new URLSearchParams(idParams).toString();
+      return `${host}${port}${path}${query ? `?${query}` : ""}`;
+    } catch {
+      // Malformed URL-like data remains a literal ID rather than throwing.
+    }
+  }
   try {
     s = decodeURIComponent(s);
   } catch {
     // keep raw if malformed percent-encoding
   }
-  s = s
-    .toLowerCase()
-    .replace(/^(?:https?:)?\/\//, "")
-    .replace(/^(?:www|m|mobile)\./, "");
-  // Strip default HTTP/HTTPS ports (:80 / :443)
-  s = s.replace(/^([^/?#]+):(?:80|443)(?=\/|$)/, "$1");
-  // Preserve ID-bearing query params (id, competition, event), strip tracking query/fragment
-  const qIdx = s.indexOf("?");
-  if (qIdx !== -1) {
-    const base = s.slice(0, qIdx);
-    const query = s.slice(qIdx + 1).split("#")[0];
-    const kept = query
-      .split("&")
-      .filter((kv) => /^(?:id|competition|event|hack|slug)=/i.test(kv))
-      .sort();
-    s = kept.length > 0 ? `${base}?${kept.join("&")}` : base;
-  } else {
-    s = s.split("#")[0];
-  }
-  s = s.replace(/\/+/g, "/").replace(/\/+$/, "");
-  // Strip common portal tab suffixes (/overview, /rules, /submissions, etc.)
-  s = s.replace(
-    /\/(?:overview|rules|resources|submissions|project-gallery|projects|details|prizes|discussions|updates|schedule)$/,
-    "",
-  );
-  return s;
+  return s.toLowerCase();
 }
 
 function findRecordSeparatorColon(entry: string): number {
@@ -106,9 +119,12 @@ function findRecordSeparatorColon(entry: string): number {
   return -1;
 }
 
-function parseExistingIdRecords(raw: string): Array<{ compId: string; project: string; raw: string }> {
+function parseExistingIdRecords(raw: string, targetCompId: string): Array<{ compId: string; project: string; raw: string; ambiguous?: boolean }> {
   return splitList(raw).map((entry) => {
     const trimmed = entry.trim();
+    if (targetCompId && normalizeCompId(trimmed) === targetCompId) {
+      return { compId: targetCompId, project: "", raw: entry };
+    }
     if (/^urn:/i.test(trimmed)) {
       const lastColon = trimmed.lastIndexOf(":");
       if (lastColon > 4 && !/^\d+$/.test(trimmed.slice(lastColon + 1))) {
@@ -120,12 +136,17 @@ function parseExistingIdRecords(raw: string): Array<{ compId: string; project: s
       }
       return { compId: normalizeCompId(trimmed), project: "", raw: entry };
     }
-    const colon = findRecordSeparatorColon(trimmed);
+    // ": " is unambiguous when a URL itself contains literal colons.
+    const firstColon = findRecordSeparatorColon(trimmed);
+    const queryColon = firstColon > 0 && trimmed.slice(0, firstColon).includes("?");
+    const explicit = queryColon ? /:\s+(?=\S)/.exec(trimmed) : null;
+    const colon = explicit?.index ?? firstColon;
     if (colon > 0) {
       return {
         compId: normalizeCompId(trimmed.slice(0, colon)),
         project: trimmed.slice(colon + 1).trim(),
         raw: entry,
+        ambiguous: !explicit && /^(?:https?:)?\/\//i.test(trimmed) && trimmed.slice(0, colon).includes("?"),
       };
     }
     return { compId: normalizeCompId(trimmed), project: "", raw: entry };
@@ -138,22 +159,13 @@ function idsMatch(targetCompId: string, existingCompId: string): boolean {
   const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
   const u1 = targetCompId.match(uuidRe)?.[0];
   const u2 = existingCompId.match(uuidRe)?.[0];
-  if (u1 && u2) return u1 === u2;
+  if (u1 && u2) return u1.toLowerCase() === u2.toLowerCase();
 
-  const segs1 = targetCompId.split("/").filter((s) => s.length >= 4 && !GENERIC_PATH_SEGMENTS.has(s));
-  const segs2 = existingCompId.split("/").filter((s) => s.length >= 4 && !GENERIC_PATH_SEGMENTS.has(s));
-  if (targetCompId.includes("/") && !existingCompId.includes("/") && segs1.includes(existingCompId)) return true;
-  if (existingCompId.includes("/") && !targetCompId.includes("/") && segs2.includes(targetCompId)) return true;
-  // Two URLs on same host sharing an identical meaningful slug segment (excluding year-only tokens)
-  if (targetCompId.includes("/") && existingCompId.includes("/")) {
-    const h1 = targetCompId.split("/")[0];
-    const h2 = existingCompId.split("/")[0];
-    if (h1 === h2) {
-      const s1 = segs1.slice(1);
-      const s2 = new Set(segs2.slice(1));
-      if (s1.some((seg) => s2.has(seg) && !/^\d{4}$/.test(seg))) return true;
-    }
-  }
+  const tail = (id: string) => id.split("?")[0].split("/").filter((seg) => seg.length >= 4 && !GENERIC_PATH_SEGMENTS.has(seg)).at(-1);
+  if (targetCompId.includes("/") && !existingCompId.includes("/") && tail(targetCompId) === existingCompId) return true;
+  if (existingCompId.includes("/") && !targetCompId.includes("/") && tail(existingCompId) === targetCompId) return true;
+  // Two different URLs are not proof of a duplicate merely because they share
+  // a parent directory or event series. Canonical equality or UUIDs are used.
   return false;
 }
 
@@ -295,10 +307,26 @@ export function evaluateSubmissionGate(rawInput: SubmissionGateInput, nowOverrid
   }
 
   // 2. Duplicate entry check
-  const existing = splitList(input.existingSubmissions, true);
+  const existing = splitList(input.existingSubmissions);
   const targetCompId = normalizeCompId(input.competitionId || "");
-  const idRecords = parseExistingIdRecords(input.existingSubmissionIds || "");
-  const matchedIdRecords = targetCompId ? idRecords.filter((rec) => idsMatch(targetCompId, rec.compId)) : [];
+  const idRecords = parseExistingIdRecords(input.existingSubmissionIds || "", targetCompId);
+  const possibleIdRecords = targetCompId ? idRecords.filter((rec) => idsMatch(targetCompId, rec.compId)) : [];
+  const matchedIdRecords = possibleIdRecords.filter((rec) => !rec.ambiguous);
+
+  if (possibleIdRecords.some((rec) => rec.ambiguous)) {
+    findings.push({
+      id: "sub-id-colon-ambiguous",
+      workflow: "submission",
+      ruleId: "SUBMISSION_EXISTING_LIST_UNVERIFIED",
+      severity: "warn",
+      title: "Potential duplicate: colon in a competition ID URL is ambiguous",
+      evidence: "A URL query contains ':' which can be an ID character or the project-name separator.",
+      explanation: "The existing record may belong to this event. The gate cannot safely distinguish a bare ID URL from an id:project record.",
+      suggestedFix: "Use percent-encoding for colons inside URLs and ': ' before the project name, or enter a bare official ID URL.",
+      autoFixable: false,
+      fieldPath: "existingSubmissionIds",
+    });
+  }
 
   if (matchedIdRecords.length > 0 && matchedIdRecords.length >= maxEntries) {
     findings.push({

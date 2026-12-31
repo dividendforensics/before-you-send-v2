@@ -168,7 +168,7 @@
       "expectedBlocked": true,
       "category": "risky-sender-domain-mismatch",
       "payload": {
-        "senderEmail": "alex@gmail.com",
+        "senderEmail": "demo@example.invalid",
         "expectedOrgDomain": "northwind.example",
         "recipients": "team@northwind.example",
         "subject": "Update",
@@ -284,7 +284,7 @@
         "expectedOrgDomain": "northwind.example",
         "recipients": "external@agency.example",
         "subject": "Contact",
-        "body": "Call candidate at 010-1234-5678.",
+        "body": "Call candidate at 010-0000-0000.",
         "attachments": "",
         "sourceFacts": "",
         "spendApproved": false

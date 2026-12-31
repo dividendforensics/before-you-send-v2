@@ -1778,11 +1778,11 @@ export default function GuardianWorkspace() {
                 </div>
                 <div className="two-col">
                   <div>
-                    <label htmlFor="sub-existing">Existing submissions (by name)</label>
+                    <label htmlFor="sub-existing">Existing submissions (comma or newline-separated)</label>
                     <textarea id="sub-existing" rows={2} value={submission.existingSubmissions} onChange={(e) => updateSubmission({ existingSubmissions: e.target.value })} />
                   </div>
                   <div>
-                    <label htmlFor="sub-existing-ids">Existing submission IDs (id:project)</label>
+                    <label htmlFor="sub-existing-ids">Existing submission IDs (ID or ID: project, one per line)</label>
                     <textarea id="sub-existing-ids" rows={2} value={submission.existingSubmissionIds} onChange={(e) => updateSubmission({ existingSubmissionIds: e.target.value })} />
                   </div>
                 </div>
